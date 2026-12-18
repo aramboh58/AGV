@@ -32,7 +32,7 @@ namespace AGV.Simulation.Services
     ///   appsettings.json: "VehicleInterface": "Mqtt"
     ///   → AGV.Host registers MqttVehicleAdapter as IVehicleAdapter
     /// </summary>
-    public sealed class SimulatedVehicleAdapter : IVehicleAdapter
+    public sealed class SimulatedVehicleAdapter : IVehicleAdapter, ISimulationTestHooks
     {
         private readonly VehicleRegistry _registry;
         private readonly ChannelRegistry _channels;
@@ -83,6 +83,33 @@ namespace AGV.Simulation.Services
             var state = GetSimStateBySerial(serialNumber);
             if (state is null) return Task.CompletedTask;
 
+            // VDA 5050 order update: same orderId with a higher
+            // orderUpdateId extends the released base of the order the
+            // vehicle is already executing. Swap the order in place and
+            // keep position, travel progress and state untouched.
+            if (state.PendingOrder is not null
+                && state.CurrentOrderId == order.OrderId)
+            {
+                if (order.OrderUpdateId > state.PendingOrder.OrderUpdateId)
+                {
+                    _logger.LogDebug(
+                        "SendOrderAsync UPDATE: {Serial} order {OrderId} " +
+                        "extended to {ReleasedCount} released of {NodeCount} nodes",
+                        serialNumber, order.OrderId,
+                        order.Nodes.Count(n => n.Released),
+                        order.Nodes.Count);
+                    state.PendingOrder = order;
+                }
+                else
+                {
+                    _logger.LogDebug(
+                        "SendOrderAsync: {Serial} ignored stale/duplicate " +
+                        "update for order {OrderId}",
+                        serialNumber, order.OrderId);
+                }
+                return Task.CompletedTask;
+            }
+
             if (state.PendingOrder is not null
                 && state.CurrentOrderId != order.OrderId
                 && state.NodeIndex < state.PendingOrder.Nodes.Count(n => n.Released) - 1)
@@ -100,12 +127,42 @@ namespace AGV.Simulation.Services
                 serialNumber, order.OrderId, order.Nodes.Count,
                 order.Nodes.Count(n => n.Released));
 
+            // A vehicle stopped part-way along an edge (paused, then given
+            // a new route) carries on from where it is when the new order
+            // starts with that same edge. Otherwise the new route starts at
+            // the last node reached, as before.
+            var keepProgress = 0.0;
+            if (state.PendingOrder is not null && state.TravelProgress > 0)
+            {
+                var old = state.PendingOrder.Nodes
+                    .Where(n => n.Released).ToList();
+                if (state.NodeIndex + 1 < old.Count
+                    && order.Nodes.Count >= 2
+                    && order.Nodes[0].NodeId == old[state.NodeIndex].NodeId
+                    && order.Nodes[1].NodeId == old[state.NodeIndex + 1].NodeId)
+                {
+                    keepProgress = state.TravelProgress;
+                }
+            }
+
             state.PendingOrder = order;
             state.CurrentOrderId = order.OrderId;
 
             state.NodeIndex = 0;
-            state.TravelProgress = 0;
-            state.StateMachine.TryTransition(ActivityState.TravelingToPickup);
+            state.TravelProgress = keepProgress;
+
+            // A loaded vehicle receiving a new order is starting its
+            // drop leg: it stays in the loaded travel state.
+            // A park / charge-park order (id starts "PARK-") is not a pickup:
+            // the vehicle just drives there and goes idle - no pick.
+            if (!state.StateMachine.IsLoaded)
+            {
+                if (IsParkOrder(order.OrderId))
+                    state.StateMachine.ForceTransition(
+                        ActivityState.TravelingEmpty, "park order");
+                else
+                    state.StateMachine.TryTransition(ActivityState.TravelingToPickup);
+            }
             state.StateMachine.SetOrderState(OrderState.Waiting);
 
             _logger.LogDebug(
@@ -115,6 +172,10 @@ namespace AGV.Simulation.Services
 
             return Task.CompletedTask;
         }
+
+        private static bool IsParkOrder(string? orderId)
+            => orderId is not null
+               && orderId.StartsWith("PARK-", StringComparison.Ordinal);
 
         public Task SendInstantActionAsync(
             string serialNumber,
@@ -135,6 +196,14 @@ namespace AGV.Simulation.Services
                             ActivityState.Idle, "cancelOrder received");
                         break;
 
+                    case "startpause":
+                        state.IsPaused = true;
+                        break;
+
+                    case "stoppause":
+                        state.IsPaused = false;
+                        break;
+
                     case "waitfortrigger":
                         state.IsWaitingForTrigger = true;
                         state.TriggerId = action.Parameters
@@ -148,9 +217,18 @@ namespace AGV.Simulation.Services
                         break;
 
                     case "startcharging":
-                        state.StateMachine.TryTransition(
-                            ActivityState.OpportunityCharging);
+                    {
+                        // Host sends mode=mandatory for a mandatory charge
+                        var mandatory = action.Parameters.Any(p =>
+                            string.Equals(p.Key, "mode",
+                                StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(p.Value, "mandatory",
+                                StringComparison.OrdinalIgnoreCase));
+                        state.StateMachine.TryTransition(mandatory
+                            ? ActivityState.MandatoryCharging
+                            : ActivityState.OpportunityCharging);
                         break;
+                    }
 
                     case "stopcharging":
                         state.StateMachine.TryTransition(
@@ -315,6 +393,13 @@ namespace AGV.Simulation.Services
                     DischargeActivity.Idle,
             };
 
+            // A paused vehicle (manual or out of service) is standing
+            // still: it draws idle power, not travel or fork power.
+            if (state.IsPaused
+                && (dischargeActivity == DischargeActivity.Traveling
+                    || dischargeActivity == DischargeActivity.Forking))
+                dischargeActivity = DischargeActivity.Idle;
+
             if (dischargeActivity != DischargeActivity.Charging)
                 state.Battery.Discharge(
                     dischargeActivity,
@@ -331,8 +416,10 @@ namespace AGV.Simulation.Services
             else if (activity == ActivityState.MaintenanceCharge)
                 state.Battery.ChargeAfterMaintenance(elapsedSeconds);
 
-            // Advance travel if vehicle is moving
-            if (state.StateMachine.IsTraveling
+            // Advance travel if vehicle is moving (not while paused:
+            // manual mode or out of service)
+            if (!state.IsPaused
+                && state.StateMachine.IsTraveling
                 && state.PendingOrder is not null
                 && !state.IsWaitingForTrigger)
             {
@@ -341,7 +428,7 @@ namespace AGV.Simulation.Services
             }
 
             // Advance fork operations
-            if (state.StateMachine.IsForking)
+            if (!state.IsPaused && state.StateMachine.IsForking)
             {
                 await AdvanceForkingAsync(
                     state, elapsedSeconds, cancellationToken);
@@ -381,10 +468,22 @@ namespace AGV.Simulation.Services
                     }
                 }
 
+                // End of the released base is NOT arrival when the order
+                // still has unreleased (horizon) nodes: the host releases
+                // its route in a sliding window as it locks ahead. Hold
+                // here until an order update releases more nodes.
+                if (order.Nodes.Any(n => !n.Released))
+                {
+                    state.TravelProgress = 0;
+                    return;
+                }
+
                 // Transition based on current activity
                 var currentActivity = state.StateMachine.Activity;
-                if (currentActivity == ActivityState.TravelingToPickup
-                    || currentActivity == ActivityState.ApproachingStand)
+                if (!state.TestMode
+                    && !IsParkOrder(state.CurrentOrderId)
+                    && (currentActivity == ActivityState.TravelingToPickup
+                        || currentActivity == ActivityState.ApproachingStand))
                 {
                     // TravelingToPickup must pass through ApproachingStand first
                     if (currentActivity == ActivityState.TravelingToPickup)
@@ -394,10 +493,11 @@ namespace AGV.Simulation.Services
                         ActivityState.Picking);
                     state.ForkOperationTimer = 0m;
                 }
-                else if (currentActivity ==
-                    ActivityState.TravelingLoaded
-                    || currentActivity ==
-                    ActivityState.ApproachingDrop)
+                else if (!state.TestMode
+                    && (currentActivity ==
+                        ActivityState.TravelingLoaded
+                        || currentActivity ==
+                        ActivityState.ApproachingDrop))
                 {
                     if (currentActivity == ActivityState.TravelingLoaded)
                         state.StateMachine.TryTransition(ActivityState.ApproachingDrop);
@@ -507,7 +607,12 @@ namespace AGV.Simulation.Services
                 {
                     state.StateMachine.TryTransition(
                         ActivityState.TravelingLoaded);
+
+                    // The pickup order is complete. Hold here until the
+                    // host sends the drop leg as a new order.
+                    state.PendingOrder = null;
                     state.NodeIndex = 0;
+                    state.TravelProgress = 0;
                 }
                 else // Dropping
                 {
@@ -530,6 +635,26 @@ namespace AGV.Simulation.Services
             SimulatedVehicleState state,
             CancellationToken cancellationToken)
         {
+            // A vehicle that starts (or is restored) on a node and has not
+            // moved yet has no coordinates: take them from its node.
+            if (state.CurrentX == 0m && state.CurrentY == 0m
+                && state.CurrentNodeId > 0)
+            {
+                var startNode = RoadMap.GetNode(state.CurrentNodeId);
+                if (startNode is not null)
+                {
+                    state.CurrentX = startNode.Position.X;
+                    state.CurrentY = startNode.Position.Y;
+                }
+            }
+
+            // Distance along the current move from the last node
+            state.Vehicle.DistanceSinceLastNodeCm =
+                state.PendingOrder is not null
+                && state.StateMachine.IsTraveling
+                    ? (decimal)state.TravelProgress
+                    : 0m;
+
             var update = new VehicleStateUpdate
             {
                 VehicleId = state.Vehicle.VehicleId,
@@ -573,6 +698,56 @@ namespace AGV.Simulation.Services
         // ----------------------------------------------------------------
         // Helpers
         // ----------------------------------------------------------------
+
+        // ----------------------------------------------------------------
+        // ISimulationTestHooks (dev-only test harness)
+        // ----------------------------------------------------------------
+
+        public async Task PlaceVehicleAsync(
+            int vehicleId,
+            int nodeId,
+            bool testMode,
+            CancellationToken cancellationToken = default,
+            bool keepLoad = false)
+        {
+            if (!_simStates.TryGetValue(vehicleId, out var state)) return;
+            if (RoadMap.GetNode(nodeId) is null) return;   // unknown node
+            var stayLoaded = keepLoad && state.StateMachine.IsLoaded;
+
+            state.PendingOrder = null;
+            state.CurrentOrderId = string.Empty;
+            state.NodeIndex = 0;
+            state.TravelProgress = 0;
+            state.ForkOperationTimer = 0m;
+            state.IsPaused = false;
+            state.IsWaitingForTrigger = false;
+            state.TestMode = testMode;
+
+            // keepLoad (operator restart): a loaded vehicle stays loaded and
+            // waits for its drop leg, as it does right after a pick.
+            state.StateMachine.ForceTransition(
+                stayLoaded ? ActivityState.TravelingLoaded : ActivityState.Idle,
+                "test placement");
+            state.StateMachine.SetOrderState(OrderState.Idle);
+
+            state.CurrentNodeId = nodeId;
+            var node = RoadMap.GetNode(nodeId);
+            if (node is not null)
+            {
+                state.CurrentX = node.Position.X;
+                state.CurrentY = node.Position.Y;
+            }
+
+            await PublishStateUpdateAsync(state, cancellationToken);
+        }
+
+        public bool IsVehicleAtRest(int vehicleId)
+            => _simStates.TryGetValue(vehicleId, out var state)
+               && state.PendingOrder is null;
+
+        public int GetVehicleNodeId(int vehicleId)
+            => _simStates.TryGetValue(vehicleId, out var state)
+                ? state.CurrentNodeId : 0;
 
         private SimulatedVehicleState? GetSimStateBySerial(
             string serialNumber)
@@ -623,6 +798,14 @@ namespace AGV.Simulation.Services
 
         // Fork operation timing
         public decimal ForkOperationTimer { get; set; }  // seconds
+
+        // Test harness: the vehicle goes idle at the end of an order
+        // instead of starting pick/drop handling
+        public bool TestMode { get; set; }
+
+        // startPause / stopPause: vehicle holds position and keeps its
+        // state (manual mode, out of service)
+        public bool IsPaused { get; set; }
 
         // waitForTrigger state
         public bool IsWaitingForTrigger { get; set; }

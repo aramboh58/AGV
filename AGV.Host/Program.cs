@@ -169,6 +169,9 @@ try
     // ----------------------------------------------------------------
     builder.Services.AddSingleton<ChannelRegistry>();
     builder.Services.AddSingleton<VehicleRegistry>();
+    builder.Services.AddSingleton<ActiveMissionRegistry>();
+    builder.Services.AddSingleton<AGV.Topology.Services.LocationCatalog>();
+    builder.Services.AddSingleton<AGV.Fleet.Services.ParkingPools>();
     builder.Services.AddSingleton<CheckTableCache>();
     builder.Services.AddSingleton<RuntimeBlockingState>();
     builder.Services.AddSingleton<TopologyVersionManager>();
@@ -193,6 +196,9 @@ try
     });
     builder.Services.AddHostedService<TopologyBackgroundService>();
 
+    if (builder.Configuration.GetValue<bool>("Simulation:PersistVehicleState"))
+        builder.Services.AddHostedService<AGV.Host.VehicleStatePersistenceService>();
+
     // ----------------------------------------------------------------
     // Routing
     // ----------------------------------------------------------------
@@ -209,7 +215,7 @@ try
     // ----------------------------------------------------------------
     // Vehicle
     // ----------------------------------------------------------------
-    // RoadMapGraphHolder — wired to topology version change event
+    // RoadMapGraphHolder ï¿½ wired to topology version change event
     builder.Services.AddSingleton<RoadMapGraphHolder>(sp =>
     {
         var holder = new RoadMapGraphHolder();
@@ -247,6 +253,13 @@ try
     builder.Services.AddHostedService(sp =>
         sp.GetRequiredService<TrafficManagerService>());
 
+    // Sliding lock window (drip feed). Traffic:LockWindowNodes in
+    // appsettings.json, default 4; 0 disables windowing.
+    builder.Services.AddSingleton(
+        builder.Configuration.GetSection(TrafficOptions.SectionName)
+            .Get<TrafficOptions>() ?? new TrafficOptions());
+    builder.Services.AddSingleton<RouteWindowManager>();
+
     builder.Services.AddSingleton<FleetManagerService>();
     builder.Services.AddSingleton<IFleetManager>(sp =>
         sp.GetRequiredService<FleetManagerService>());
@@ -277,6 +290,15 @@ try
     // Dashboard broadcaster
     // ----------------------------------------------------------------
     builder.Services.AddSingleton<AGV.Dashboard.Services.DashboardBroadcaster>();
+    builder.Services.AddSingleton<AGV.Dashboard.Services.MissionBoardService>();
+    builder.Services.AddSingleton<AGV.Dashboard.Services.ScenarioService>(sp =>
+        new AGV.Dashboard.Services.ScenarioService(
+            sp.GetRequiredService<AGV.Dashboard.Services.MissionBoardService>(),
+            sp.GetRequiredService<MissionQueueService>(),
+            sp.GetRequiredService<VehicleRegistry>(),
+            sp.GetRequiredService<ActiveMissionRegistry>(),
+            sp.GetRequiredService<Microsoft.Extensions.Hosting.IHostEnvironment>()));
+    builder.Services.AddSingleton<AGV.Dashboard.Services.DeadlockTestService>();
     builder.Services.AddHostedService(sp =>
         sp.GetRequiredService<AGV.Dashboard.Services.DashboardBroadcaster>());
 
@@ -298,7 +320,7 @@ try
         AGV.Dashboard.Services.DashboardCircuitHandler>();
 
     // ----------------------------------------------------------------
-    // Vehicle interface — Simulation or Mqtt
+    // Vehicle interface ï¿½ Simulation or Mqtt
     // ----------------------------------------------------------------
     var vehicleInterface = builder.Configuration
         .GetValue<string>("VehicleInterface") ?? "Simulation";
@@ -335,6 +357,12 @@ try
         builder.Services.AddSingleton<SimulatedVehicleAdapter>();
         builder.Services.AddSingleton<IVehicleAdapter>(sp =>
             sp.GetRequiredService<SimulatedVehicleAdapter>());
+
+        builder.Services.AddSingleton<AGV.Core.Interfaces.ISimulationTestHooks>(
+            sp => sp.GetRequiredService<SimulatedVehicleAdapter>());
+        builder.Services.AddSingleton<AGV.Core.Interfaces.ISimulationControl>(
+            sp => sp.GetRequiredService<SimulationEngineService>());
+
 
         builder.Services.AddSingleton<SimulationEngineService>();
         builder.Services.AddHostedService(sp =>
@@ -422,6 +450,16 @@ try
 
         registry.RegisterAll(vehicles);
 
+        if (app.Configuration.GetValue<bool>("Simulation:PersistVehicleState"))
+            await AGV.Host.VehicleStatePersistenceService.RestoreAsync(
+                db, registry,
+                app.Services.GetRequiredService<ILoggerFactory>()
+                   .CreateLogger("VehicleRestore"));
+
+        await AGV.Host.CheckTableLoader.LoadAsync(db,
+            app.Services.GetRequiredService<AGV.Fleet.Infrastructure.CheckTableCache>(),
+            app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("CheckTable"));
+
         Log.Information("VehicleRegistry loaded: {Count} vehicles",
             vehicles.Count);
     }
@@ -458,7 +496,7 @@ try
             opportunityNodeIds.Count, mandatoryNodeIds.Count);
     }
 
-    // Wire press demand — load press stand node IDs and subscribe RollDemanded
+    // Wire press demand ï¿½ load press stand node IDs and subscribe RollDemanded
     using (var scope = app.Services.CreateScope())
     {
         var db = scope.ServiceProvider
@@ -478,24 +516,97 @@ try
         //await AGV.Tools.ExportRoadmapJson.ExportAsync(db,
         //    @"C:\Dev\AGV\AGV.Host\wwwroot\nyt_agv_roadmap.json");
 
-        // Load press stand drop node IDs (LPS*A and UPS*A nodes)
-        var pressStandNodeIds = await db.Set<AGV.Core.Entities.Node>()
-            .Where(n => n.NodeId >= 5000 && n.NodeId <= 6999)
-            .Select(n => n.NodeId)
-            .ToListAsync();
-        simOptions.PressStandNodeIds = pressStandNodeIds;
+        var locationCatalog = app.Services
+            .GetRequiredService<AGV.Topology.Services.LocationCatalog>();
+        locationCatalog.Load(
+            await db.Set<AGV.Core.Entities.Location>().AsNoTracking().ToListAsync(),
+            await db.Set<AGV.Core.Entities.LocationAssignment>().AsNoTracking().ToListAsync());
+        Console.WriteLine(
+            $"Location catalog: {locationCatalog.LocationCount} locations, " +
+            $"{locationCatalog.AssignmentCount} assignments.");
 
-        // Load staging pickup assignment IDs keyed by node name
-        var stagingAssignmentIds = await db.Set<AGV.Core.Entities.Node>()
-            .Where(n => n.NodeId >= 7300 && n.NodeId <= 7630
-                     && n.NodeType == NodeType.DestinationOnly)
-            .Select(n => n.NodeId)
-            .ToListAsync();
+        // Park / charge location pools (information only for now: nothing
+        // consumes them yet). Node type 2 is NoStopNode, which the router
+        // cannot route to, so it is not a usable park location.
+        var currentNodes = (await db.Set<AGV.Core.Entities.Node>()
+                .AsNoTracking().ToListAsync())
+            .GroupBy(n => n.NodeId)
+            .Select(g => g.OrderByDescending(n => n.EffectiveFromVersionId).First())
+            .Where(n => !n.IsDeleted)
+            .ToList();
+        var parkingPools = app.Services
+            .GetRequiredService<AGV.Fleet.Services.ParkingPools>();
+        parkingPools.Load(
+            locationCatalog,
+            currentNodes.Where(n => (int)n.NodeType != 2)
+                        .Select(n => n.NodeId).ToHashSet());
+        Log.Information("{Pools}", parkingPools.Describe());
 
-        // Build press stand drop assignment lookup: NodeId -> AssignmentId
-        var dropAssignments = await db.Set<AGV.Core.Entities.Node>()
-            .Where(n => n.NodeId >= 5000 && n.NodeId <= 6999)
-            .ToDictionaryAsync(n => n.NodeId, n => n.NodeId);
+        // Mission generation from locations (location name + operation).
+        // Press stands are the P4x_NN drop locations; pickups are the
+        // LANE_n pick locations. Patterns can move to configuration later.
+        var pressStandPattern =
+            new System.Text.RegularExpressions.Regex(@"^P4\d_\d{2}$");
+        var pickupPattern =
+            new System.Text.RegularExpressions.Regex(@"^LANE_\d+$");
+
+        // The router only accepts stop nodes and destination-only nodes as
+        // destinations. A location assigned to a NoStopNode node can never be
+        // routed to ("Destination node N is not a stop node"), so such
+        // locations are left out of press demand.
+        var roadmapPath = new[]
+            {
+                Path.Combine(app.Environment.WebRootPath ?? "", "nyt_agv_roadmap.json"),
+                Path.Combine(app.Environment.ContentRootPath, "wwwroot", "nyt_agv_roadmap.json"),
+                Path.Combine(AppContext.BaseDirectory, "nyt_agv_roadmap.json"),
+            }
+            .FirstOrDefault(File.Exists);
+
+        HashSet<int>? routableNodeIds = null;
+        if (roadmapPath is null)
+        {
+            Log.Warning(
+                "Press demand: nyt_agv_roadmap.json not found - NoStopNode filter skipped");
+        }
+        else
+        {
+            using var roadmapDoc = System.Text.Json.JsonDocument.Parse(
+                await File.ReadAllTextAsync(roadmapPath));
+            routableNodeIds = roadmapDoc.RootElement
+                .GetProperty("nodes").EnumerateArray()
+                .Where(n => n.GetProperty("nodeType").GetString() != "NoStopNode")
+                .Select(n => n.GetProperty("nodeId").GetInt32())
+                .ToHashSet();
+        }
+
+        var pressStandDropsAll = locationCatalog
+            .GetEntries(AGV.Core.Enums.OperationType.Drop)
+            .Where(e => pressStandPattern.IsMatch(e.LocationName))
+            .ToList();
+        var pickupLocationsAll = locationCatalog
+            .GetEntries(AGV.Core.Enums.OperationType.Pick)
+            .Where(e => pickupPattern.IsMatch(e.LocationName))
+            .ToList();
+
+        var pressStandDrops = pressStandDropsAll
+            .Where(e => routableNodeIds is null || routableNodeIds.Contains(e.NodeId)).ToList();
+        var pickupLocations = pickupLocationsAll
+            .Where(e => routableNodeIds is null || routableNodeIds.Contains(e.NodeId)).ToList();
+
+        foreach (var e in pressStandDropsAll.Except(pressStandDrops))
+            Log.Warning(
+                "Press demand: drop location {Name} (node {NodeId}) is a NoStopNode - excluded",
+                e.LocationName, e.NodeId);
+        foreach (var e in pickupLocationsAll.Except(pickupLocations))
+            Log.Warning(
+                "Press demand: pick location {Name} (node {NodeId}) is a NoStopNode - excluded",
+                e.LocationName, e.NodeId);
+
+        simOptions.PressStandNodeIds = pressStandDrops
+            .Select(e => e.NodeId).Distinct().ToList();
+        var dropByNode = pressStandDrops
+            .GroupBy(e => e.NodeId)
+            .ToDictionary(g => g.Key, g => g.First());
         int missionCounter = 0;
 
         // Subscribe to RollDemanded
@@ -503,24 +614,38 @@ try
         {
             try
             {
-                if (!dropAssignments.TryGetValue(
-                    args.PressStandNodeId, out var dropNodeId))
+                if (pickupLocations.Count == 0
+                    || !dropByNode.TryGetValue(
+                        args.PressStandNodeId, out var drop))
                 {
                     Log.Warning(
-                        "RollDemanded: no assignment found for node {NodeId}",
+                        "RollDemanded: no location for node {NodeId}",
                         args.PressStandNodeId);
                     return;
                 }
-                var pickupNodeId = stagingAssignmentIds[
-                    Math.Abs(Interlocked.Increment(ref missionCounter))
-                    % stagingAssignmentIds.Count];
+
+                var pick = pickupLocations[(int)(
+                    (uint)Interlocked.Increment(ref missionCounter)
+                    % (uint)pickupLocations.Count)];
+
                 var context = new AGV.Core.Messages.MissionContext
                 {
                     MissionId = 0,
                     CurrentOrderId = $"ORD{Guid.NewGuid():N}"[..12]
                         .ToUpperInvariant(),
-                    PickupNodeId = pickupNodeId,
-                    DropNodeId = dropNodeId,
+                    PickupNodeId = pick.NodeId,
+                    DropNodeId = drop.NodeId,
+                    Parts = new[]
+                    {
+                        new AGV.Core.Messages.MissionPart(
+                            pick.LocationName,
+                            AGV.Core.Enums.OperationType.Pick,
+                            pick.NodeId),
+                        new AGV.Core.Messages.MissionPart(
+                            drop.LocationName,
+                            AGV.Core.Enums.OperationType.Drop,
+                            drop.NodeId),
+                    },
                     Priority = AGV.Core.Enums.MissionPriority.Normal,
                     CreatedAt = DateTime.UtcNow,
                 };
@@ -533,8 +658,8 @@ try
         };
 
         Log.Information(
-            "Press demand wired: {Count} press stands, {Staging} staging positions",
-            pressStandNodeIds.Count, stagingAssignmentIds.Count);
+            "Press demand wired: {Count} press stands, {Pickups} pickup lanes",
+            pressStandDrops.Count, pickupLocations.Count);
     }
 
     await app.RunAsync();

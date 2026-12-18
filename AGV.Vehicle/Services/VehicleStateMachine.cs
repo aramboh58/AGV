@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -53,6 +53,8 @@ namespace AGV.Vehicle.Services
                     ActivityState.TravelingToMandatoryCharge,
                     ActivityState.TravelingToMaintenance,
                     ActivityState.QueuedForCharge,
+                    ActivityState.OpportunityCharging, // on a charger (park-charge)
+                    ActivityState.MandatoryCharging,   // on a charger (park-charge)
                     ActivityState.OutOfService,
                 },
                 [ActivityState.TravelingToPickup] = new HashSet<ActivityState>

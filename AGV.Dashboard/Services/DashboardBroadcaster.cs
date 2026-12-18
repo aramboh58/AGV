@@ -1,9 +1,10 @@
-using AGV.Core.Enums;
+﻿using AGV.Core.Enums;
 using AGV.Core.Logging;
 using AGV.Core.Messages;
 using AGV.Dashboard.Hubs;
 using AGV.Fleet.Infrastructure;
 using AGV.Fleet.Services;
+using AGV.Topology.Services;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -68,6 +69,9 @@ namespace AGV.Dashboard.Services
         private readonly ILogger _logger;
         private readonly VehicleRegistry _registry;
         private readonly TrafficManagerService _traffic;
+        private readonly ActiveMissionRegistry _activeMissions;
+        private readonly RoadMapGraphHolder _graphHolder;
+        private readonly LocationCatalog _locations;
 
         // Was Dictionary<int, Queue<(DateTime,decimal)>> with NO lock —
         // genuinely unsynchronized concurrent access. See class-level
@@ -106,12 +110,18 @@ namespace AGV.Dashboard.Services
             ChannelRegistry channels,
             VehicleRegistry registry,
             TrafficManagerService traffic,
+            ActiveMissionRegistry activeMissions,
+            RoadMapGraphHolder graphHolder,
+            LocationCatalog locations,
             ILoggerFactory loggerFactory)
         {
             _hub = hub;
             _channels = channels;
             _registry = registry;
             _traffic = traffic;
+            _activeMissions = activeMissions;
+            _graphHolder = graphHolder;
+            _locations = locations;
             _logger = loggerFactory.CreateLogger(LogDomains.Dashboard);
         }
 
@@ -222,7 +232,7 @@ namespace AGV.Dashboard.Services
                         var dto = new VehicleStateDto(
                             update.VehicleId,
                             update.SerialNumber,
-                            update.ActivityState.ToString(),
+                            DisplayState(update.VehicleId, update.ActivityState),
                             update.BatteryStateOfCharge,
                             update.IsCharging,
                             update.IsLoaded,
@@ -396,6 +406,53 @@ namespace AGV.Dashboard.Services
                 "GetVehicleDetail: V{Id} SOC history points={Count}",
                 vehicleId, socPoints.Count);
 
+            var graph = _graphHolder.Graph;
+            var (currentPart, nextPart) = GetMissionParts(vehicle, graph);
+
+            var lockedNodes = _traffic.GetVehicleLockedNodeIds(vehicleId)
+                .OrderBy(id => id)
+                .Select(id => NodeRef(graph, id))
+                .ToList();
+
+            var lockedMoves = _traffic.GetVehicleLockedMoveIds(vehicleId)
+                .OrderBy(id => id)
+                .Select(id => graph?.GetMoveById(id))
+                .Where(m => m is not null)
+                .Select(m => new MoveRefDto(
+                    m!.MoveId,
+                    NodeRef(graph, m.FromNodeId),
+                    NodeRef(graph, m.ToNodeId)))
+                .ToList();
+
+            // A vehicle held by a CHECK is not waiting on its target node
+            // (that node is free): show the guarded node and who holds it.
+            var waitedNodes = new List<NodeRefDto>();
+            foreach (var id in _traffic.GetVehicleWaitedNodeIds(vehicleId))
+            {
+                var holder = _traffic.GetNodeHolderVehicleId(id);
+                if (holder is null
+                    && _traffic.GetVehicleCheckWait(vehicleId) is { } cw)
+                {
+                    var guarded = cw.IsMove
+                        ? NodeRef(graph, id)
+                        : NodeRef(graph, cw.GuardedId);
+                    waitedNodes.Add(guarded with
+                    {
+                        Name = cw.IsMove
+                            ? $"check (move {cw.GuardedId}) on {id}"
+                            : "check " + (guarded.Name ?? ""),
+                        HeldByVehicleId = cw.HolderVehicleId
+                    });
+                }
+                else
+                {
+                    waitedNodes.Add(NodeRef(graph, id) with
+                    {
+                        HeldByVehicleId = holder
+                    });
+                }
+            }
+
             return new VehicleDetailDto(
                 vehicle.VehicleId,
                 vehicle.SerialNumber,
@@ -405,7 +462,94 @@ namespace AGV.Dashboard.Services
                 vehicle.CurrentMissionId,
                 vehicle.PlannedRouteNodeIds.ToList(),
                 vehicle.CurrentNodeId,
-                socPoints);
+                socPoints,
+                currentPart,
+                nextPart,
+                lockedNodes,
+                lockedMoves,
+                waitedNodes,
+                ModeOf(vehicle),
+                vehicle.DistanceSinceLastNodeCm);
+        }
+
+        // ----------------------------------------------------------------
+        // Vehicle mode (Auto / Manual / OutOfService)
+        // ----------------------------------------------------------------
+
+        private static string ModeOf(AGV.Core.Entities.Vehicle v)
+            => !v.IsInService ? "OutOfService"
+             : v.IsManual ? "Manual"
+             : "Auto";
+
+        /// <summary>
+        /// The state string shown on the map and fleet grid: manual and
+        /// out-of-service override the vehicle's reported activity.
+        /// </summary>
+        private string DisplayState(int vehicleId, ActivityState reported)
+        {
+            var v = _registry.GetById(vehicleId);
+            if (v is not null)
+            {
+                if (!v.IsInService) return "OutOfService";
+                if (v.IsManual) return "Manual";
+            }
+            return reported.ToString();
+        }
+
+        // ----------------------------------------------------------------
+        // Popup detail helpers (#5)
+        // ----------------------------------------------------------------
+
+        /// <summary>
+        /// Builds a node reference for the popup. The display name is the
+        /// node's location name when it has one (preferring the location
+        /// whose operation matches), otherwise the node name.
+        /// </summary>
+        private NodeRefDto NodeRef(
+            RoadMapGraph? graph, int nodeId, OperationType? operation = null)
+            => new(nodeId,
+                _locations.GetLabel(nodeId, operation)
+                    ?? graph?.GetNode(nodeId)?.NodeName);
+
+        /// <summary>
+        /// Derives the current and next mission part from the vehicle's
+        /// active MissionContext. A mission currently has two parts,
+        /// Pick (at PickupNodeId) then Drop (at DropNodeId); an unloaded
+        /// vehicle is on Pick, a loaded one is on Drop. Kept in one place
+        /// so it can later become an n-part list.
+        /// </summary>
+        private (MissionPartDto? Current, MissionPartDto? Next) GetMissionParts(
+            AGV.Core.Entities.Vehicle vehicle, RoadMapGraph? graph)
+        {
+            var mission = _activeMissions.GetByVehicle(vehicle.VehicleId);
+            if (mission is null) return (null, null);
+
+            // Missions built from locations carry their parts: show the
+            // exact location name. An unloaded vehicle is on the first
+            // part, a loaded one on the second.
+            if (mission.Parts.Count > 0)
+            {
+                var index = vehicle.IsLoaded
+                    ? Math.Min(1, mission.Parts.Count - 1)
+                    : 0;
+
+                MissionPartDto ToDto(MissionPart p) => new(
+                    p.Operation.ToString(),
+                    new NodeRefDto(p.NodeId, p.LocationName));
+
+                return (
+                    ToDto(mission.Parts[index]),
+                    index + 1 < mission.Parts.Count
+                        ? ToDto(mission.Parts[index + 1])
+                        : null);
+            }
+
+            var pick = new MissionPartDto(
+                "Pick", NodeRef(graph, mission.PickupNodeId, OperationType.Pick));
+            var drop = new MissionPartDto(
+                "Drop", NodeRef(graph, mission.DropNodeId, OperationType.Drop));
+
+            return vehicle.IsLoaded ? (drop, null) : (pick, drop);
         }
 
         private async Task BroadcastMissionUpdatesAsync(CancellationToken ct)

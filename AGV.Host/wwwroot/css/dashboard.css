@@ -69,6 +69,18 @@ html, body {
     flex-direction: column;
     height: 100vh;
     background: var(--bg-base);
+    /* Dragging on the map was highlighting page text. Operators don't
+       select dashboard text, so turn selection off... */
+    -webkit-user-select: none;
+    user-select: none;
+}
+
+/* ...except popup values, which can still be copied (e.g. a mission id). */
+.popup-title,
+.popup-value,
+.route-node {
+    -webkit-user-select: text;
+    user-select: text;
 }
 
 .dash-body {
@@ -360,26 +372,34 @@ html, body {
 }
 
 /* ── Map SVG Styles ─────────────────────────────────────────────── */
-.map-edge         { stroke: var(--map-edge); stroke-width: 1.5; fill: none; }
-.map-edge-cross   { stroke: var(--map-edge-bright); stroke-width: 2; fill: none; }
+.map-edge         { stroke: var(--map-edge); stroke-width: 1.5; fill: none;
+                    vector-effect: non-scaling-stroke; }
+.map-edge-cross   { stroke: var(--map-edge-bright); stroke-width: 2; fill: none;
+                    vector-effect: non-scaling-stroke; }
 .map-node         { fill: var(--map-node); stroke: var(--map-node-stroke);
-                    stroke-width: 1; r: 3; }
+                    stroke-width: 1; r: 3; vector-effect: non-scaling-stroke; }
 .map-node-press   { fill: var(--map-press-stand); stroke: var(--accent-green);
-                    stroke-width: 1.5; r: 4; }
+                    stroke-width: 1.5; r: 4; vector-effect: non-scaling-stroke; }
 .map-node-charge  { fill: var(--map-charge-node); stroke: var(--accent-cyan);
-                    stroke-width: 1.5; r: 4; }
+                    stroke-width: 1.5; r: 4; vector-effect: non-scaling-stroke; }
 .map-node-staging { fill: #1a2a1a; stroke: var(--accent-yellow);
-                    stroke-width: 1.5; r: 4; }
+                    stroke-width: 1.5; r: 4; vector-effect: non-scaling-stroke; }
 
 /* Vehicle dots */
 .vehicle-group {
     pointer-events: all;
     cursor: pointer;
-    filter: drop-shadow(0 0 3px currentColor);
+    /* No CSS filter here: filter: drop-shadow() is rasterised to a bitmap
+       and goes blocky/blurry when the SVG viewBox is zoomed. The glow is
+       drawn instead as a wide translucent stroke painted behind the fill
+       (paint-order: stroke), which is vector and stays sharp at any zoom. */
 }
 
 .vehicle-shape {
-    stroke-width: 1;
+    stroke-width: 3;
+    stroke-opacity: 0.2;
+    stroke-linejoin: round;
+    paint-order: stroke;
 }
 
 .vehicle-group.state-idle .vehicle-shape {
@@ -476,7 +496,7 @@ html, body {
     position: absolute;
     top: 44px;
     left: 12px;
-    width: 220px;
+    width: 260px;
     background: var(--bg-panel);
     border: 1px solid var(--border-bright);
     border-radius: 4px;
@@ -485,6 +505,14 @@ html, body {
     display: flex;
     flex-direction: column;
     gap: 6px;
+    max-height: calc(100% - 56px);
+    overflow-y: auto;
+    overflow-x: hidden;
+}
+
+/* One scrolling pane: sections keep their natural height */
+.vehicle-popup > * {
+    flex-shrink: 0;
 }
 
 .popup-close {
@@ -551,7 +579,7 @@ html, body {
 
 .soc-sparkline {
     width: 100%;
-    height: 40px;
+    height: 28px;
     display: block;
 }
 
@@ -571,8 +599,6 @@ html, body {
     display: flex;
     flex-wrap: wrap;
     gap: 3px;
-    max-height: 80px;
-    overflow-y: auto;
 }
 
 .route-node {
@@ -589,6 +615,22 @@ html, body {
     border-color: var(--accent-cyan);
     color: var(--accent-cyan);
     background: #0a1929;
+}
+
+.route-node-wait {
+    border-color: #f59e0b;
+    color: #f59e0b;
+    background: #1f1608;
+}
+
+.popup-part {
+    text-align: right;
+    margin-left: 8px;
+}
+
+.popup-empty {
+    font-size: 9px;
+    color: var(--text-dim);
 }
 .map-controls {
     position: absolute;
@@ -622,3 +664,501 @@ html, body {
         border-color: var(--accent-cyan);
         color: var(--accent-cyan);
     }
+
+/* ── Mission queue viewer (#4) ───────────────────────────────────── */
+.panel-label-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.queue-btn,
+.builder-btn,
+.scenario-btn {
+    font-family: var(--font-display);
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    padding: 2px 8px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-bright);
+    border-radius: 3px;
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+
+    .queue-btn:hover,
+    .builder-btn:hover,
+    .scenario-btn:hover,
+    .queue-btn-on {
+        border-color: var(--accent-cyan);
+        color: var(--accent-cyan);
+    }
+
+.mission-board {
+    pointer-events: all;
+    position: absolute;
+    top: 44px;
+    right: 312px;
+    width: 380px;
+    max-height: calc(100% - 56px);
+    overflow-y: auto;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-bright);
+    border-radius: 4px;
+    padding: 10px;
+    z-index: 100;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.board-close {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 16px;
+    height: 16px;
+    font-size: 9px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 2px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    padding: 0;
+    line-height: 1;
+}
+
+    .board-close:hover,
+    .board-cancel:hover {
+        border-color: var(--accent-red);
+        color: var(--accent-red);
+    }
+
+.board-row {
+    padding: 4px 6px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.board-row-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+}
+
+.board-id    { color: var(--text-primary); font-weight: 500; }
+.board-veh   { color: var(--accent-cyan); }
+.board-state { color: var(--text-secondary); font-size: 9px; }
+.board-pri   { color: var(--accent-yellow); font-size: 9px; }
+.board-age   { color: var(--text-dim); margin-left: auto; }
+
+.board-cancel {
+    width: 14px;
+    height: 14px;
+    font-size: 8px;
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 2px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    padding: 0;
+    line-height: 1;
+}
+
+.board-parts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+}
+
+/* ── Mission builder (#3) ────────────────────────────────────────── */
+.label-btns { display: flex; gap: 4px; }
+
+.mission-builder {
+    pointer-events: all;
+    position: absolute;
+    top: 44px;
+    right: 704px;
+    width: 260px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-bright);
+    border-radius: 4px;
+    padding: 10px;
+    z-index: 100;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.builder-close {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 16px;
+    height: 16px;
+    font-size: 9px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 2px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    padding: 0;
+    line-height: 1;
+}
+
+    .builder-close:hover {
+        border-color: var(--accent-red);
+        color: var(--accent-red);
+    }
+
+.builder-select {
+    width: 100%;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 3px 4px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-bright);
+    border-radius: 3px;
+    color: var(--text-primary);
+    -webkit-user-select: text;
+    user-select: text;
+}
+
+.builder-submit {
+    margin-top: 4px;
+    font-family: var(--font-display);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    padding: 5px 0;
+    background: #0a1929;
+    border: 1px solid var(--accent-cyan);
+    border-radius: 3px;
+    color: var(--accent-cyan);
+    cursor: pointer;
+}
+
+    .builder-submit:hover { background: #0e2a46; }
+
+.builder-msg {
+    min-height: 14px;
+    font-size: 10px;
+    color: var(--text-secondary);
+}
+
+/* ── Simulation choreography (SIMULATION / DEMO ONLY) ────────────── */
+.scenario-dialog {
+    pointer-events: all;
+    position: absolute;
+    top: 44px;
+    left: 12px;
+    width: 900px;
+    max-height: calc(100% - 56px);
+    overflow-y: auto;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-bright);
+    border-radius: 4px;
+    padding: 10px;
+    z-index: 110;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.sc-tag {
+    margin-left: 10px;
+    font-family: var(--font-display);
+    font-size: 9px;
+    letter-spacing: 0.12em;
+    color: var(--accent-orange);
+    border: 1px solid var(--accent-orange);
+    border-radius: 2px;
+    padding: 1px 5px;
+    vertical-align: middle;
+}
+
+.sc-toolbar { display: flex; gap: 6px; align-items: center; }
+.sc-toolbar .builder-select { width: auto; flex: 1; min-width: 0; }
+.sc-toolbar .sc-name  { flex: 2; -webkit-user-select: text; user-select: text; }
+.toolbar-off, .sc-toolbar .sc-off { flex: 0 0 70px; }
+.sc-toolbar .sc-pri   { flex: 0 0 100px; }
+
+.sc-btn {
+    font-family: var(--font-display);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    padding: 4px 10px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-bright);
+    border-radius: 3px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+    .sc-btn:hover { border-color: var(--accent-cyan); color: var(--accent-cyan); }
+    .sc-run  { border-color: var(--accent-green); color: var(--accent-green); }
+    .sc-stop { border-color: var(--accent-red);   color: var(--accent-red); }
+
+.sc-runline {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--accent-cyan);
+}
+
+.sc-gridwrap {
+    max-height: 340px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 3px;
+}
+
+.sc-grid {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-primary);
+}
+
+    .sc-grid th {
+        position: sticky;
+        top: 0;
+        background: var(--bg-card);
+        text-align: left;
+        font-family: var(--font-display);
+        font-size: 9px;
+        letter-spacing: 0.1em;
+        color: var(--text-secondary);
+        padding: 4px 6px;
+        border-bottom: 1px solid var(--border-bright);
+    }
+
+    .sc-grid td {
+        padding: 3px 6px;
+        border-bottom: 1px solid var(--border);
+        -webkit-user-select: text;
+        user-select: text;
+    }
+
+.sc-status-pending { color: var(--text-dim); }
+.sc-status-queued  { color: var(--accent-yellow); }
+.sc-status-active  { color: var(--accent-cyan); }
+.sc-status-done    { color: var(--accent-green); }
+.sc-status-failed  { color: var(--accent-red); }
+
+.sc-note { font-size: 10px; color: var(--text-secondary); letter-spacing: 0.04em; }
+
+/* Floating panels: title bar is the drag handle; two panels are resizable */
+.vehicle-popup .popup-title,
+.mission-board .popup-title,
+.mission-builder .popup-title,
+.scenario-dialog .popup-title {
+    cursor: grab;
+}
+
+.mission-board, .scenario-dialog {
+    resize: both;
+}
+
+.scenario-dialog {
+    min-width: 520px;
+}
+/* Vehicle service / manual */
+.vehicle-group.state-manual .vehicle-shape {
+    fill: var(--accent-yellow);
+    stroke: var(--accent-yellow);
+}
+
+.vehicle-group.state-oos .vehicle-shape {
+    fill: #6b7280;
+    stroke: #9ca3af;
+    opacity: .7;
+}
+
+.vehicle-card.state-manual {
+    border-left: 3px solid var(--accent-yellow);
+}
+
+.vehicle-card.state-oos {
+    border-left: 3px solid #6b7280;
+    opacity: .7;
+}
+
+.state-manual .vc-state {
+    color: var(--accent-yellow);
+}
+
+.state-oos .vc-state {
+    color: #9ca3af;
+}
+
+.vc-buttons {
+    display: flex;
+    gap: 6px;
+    margin: 4px 0;
+}
+
+.vc-btn {
+    flex: 1;
+    padding: 4px 6px;
+    font: inherit;
+    font-size: 11px;
+    cursor: pointer;
+    background: #1f2937;
+    color: #e5e7eb;
+    border: 1px solid #4b5563;
+    border-radius: 3px;
+}
+
+    .vc-btn:hover {
+        background: #374151;
+    }
+
+.vc-manual {
+    border-color: var(--accent-yellow);
+    color: var(--accent-yellow);
+}
+
+.vc-oos {
+    border-color: #9ca3af;
+}
+
+.vc-keep {
+    display: block;
+    font-size: 11px;
+    color: #9ca3af;
+    margin: 4px 0;
+}
+
+/* Loaded marker */
+.vehicle-group .load-marker {
+    display: none;
+    fill: #f59e0b;
+    stroke: #ffffff;
+    stroke-width: 1;
+}
+
+.vehicle-group.has-load .load-marker {
+    display: block;
+}
+
+.vc-load {
+    color: #f59e0b;
+    margin-left: 4px;
+    font-size: 10px;
+}
+
+.vehicle-card.has-load {
+    box-shadow: inset 0 0 0 1px #f59e0b;
+}
+
+/* Deadlock test panel (dev only) */
+.test-dialog {
+    pointer-events: all;
+    position: absolute;
+    top: 44px;
+    left: 12px;
+    width: 860px;
+    min-width: 520px;
+    max-height: calc(100% - 56px);
+    overflow-y: auto;
+    resize: both;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-bright);
+    border-radius: 4px;
+    padding: 10px;
+    z-index: 110;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+    .test-dialog .popup-title {
+        cursor: grab;
+    }
+
+.ts-block {
+    font-size: 11px;
+    color: var(--accent-yellow);
+    border: 1px solid var(--accent-yellow);
+    border-radius: 3px;
+    padding: 5px 8px;
+}
+
+.ts-pass {
+    color: var(--accent-green);
+    font-weight: 700;
+}
+
+.ts-fail {
+    color: var(--accent-red);
+    font-weight: 700;
+}
+
+.ts-running {
+    color: var(--accent-cyan);
+    font-weight: 700;
+}
+
+.ts-pending {
+    color: var(--text-dim);
+}
+
+/* Restart node entry (out-of-service vehicle with released locks) */
+.vc-node {
+    width: 5.5em;
+    padding: 4px 6px;
+    margin-right: 6px;
+    background: #0b1220;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 3px;
+    font: inherit;
+    text-align: center;
+}
+
+
+/* ── Simulation draft grid: row selection and inline edit ────────── */
+.sc-grid tbody tr[data-ridx] td {
+    -webkit-user-select: none;
+    user-select: none;
+    cursor: default;
+}
+
+.sc-grid tbody tr.sc-sel td,
+.sc-grid tbody tr.sc-drag td {
+    background: #0a1929;
+}
+
+    .sc-grid tbody tr.sc-sel td:first-child,
+    .sc-grid tbody tr.sc-drag td:first-child {
+        box-shadow: inset 2px 0 0 var(--accent-cyan);
+    }
+
+.sc-grid tbody tr.sc-editrow td {
+    background: var(--bg-card);
+}
+
+.sc-grid .sc-editrow .builder-select {
+    width: 100%;
+    min-width: 0;
+}
+
+.sc-editbtns {
+    white-space: nowrap;
+}
+
+    .sc-editbtns .sc-btn {
+        padding: 2px 6px;
+    }
+

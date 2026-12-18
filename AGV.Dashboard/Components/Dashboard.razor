@@ -1,5 +1,6 @@
-@page "/"
+﻿@page "/"
 @using AGV.Core.Enums
+@using AGV.Core.Interfaces
 @using AGV.Core.Messages
 @using AGV.Fleet.Infrastructure
 @using AGV.Dashboard.Services
@@ -7,6 +8,10 @@
 @inject NavigationManager Nav
 @inject VehicleRegistry VehicleRegistry
 @inject DashboardBroadcaster Broadcaster
+@inject MissionBoardService MissionBoard
+@inject ScenarioService Scenarios
+@inject DeadlockTestService Tests
+@inject IFleetManager Fleet
 @inject IJSRuntime JS
 @inject ILogger<Dashboard> Logger
 @inject CircuitCleanupRegistry CircuitCleanup
@@ -56,7 +61,18 @@
 
             <!-- Mission Counters -->
             <section class="counter-panel">
-                <div class="panel-label">MISSIONS</div>
+                <div class="panel-label panel-label-row">
+                    <span>MISSIONS</span>
+                    <span class="label-btns">
+                        @if (Tests.Enabled)
+                        {
+                            <button class="scenario-btn @(_tsOpen ? "queue-btn-on" : "")" data-ts="toggle">TEST</button>
+                        }
+                        <button class="scenario-btn @(_scOpen ? "queue-btn-on" : "")" data-sc="toggle">SIM</button>
+                        <button class="builder-btn @(_builderOpen ? "queue-btn-on" : "")">NEW</button>
+                        <button class="queue-btn @(_boardOpen ? "queue-btn-on" : "")">QUEUE</button>
+                    </span>
+                </div>
                 <div class="counters">
                     <div class="counter">
                         <span class="counter-value" id="cnt-enqueued">@_enqueued</span>
@@ -80,9 +96,15 @@
                 <div class="vehicle-grid">
                     @foreach (var v in _vehicleStates.Values.OrderBy(v => v.VehicleId))
                     {
-                        <div class="vehicle-card @GetStateClass(v.ActivityState)">
+                        <div class="vehicle-card @GetStateClass(v.ActivityState) @LoadClass(v.IsLoaded)">
                             <div class="vc-id">F@(v.VehicleId.ToString("D2"))</div>
-                            <div class="vc-state">@GetStateAbbrev(v.ActivityState)</div>
+                            <div class="vc-state">
+                                @GetStateAbbrev(v.ActivityState)
+                                @if (v.IsLoaded)
+                                {
+                                    <span class="vc-load" title="Loaded">&#9632;</span>
+                                }
+                            </div>
                             <div class="vc-soc">
                                 <div class="soc-bar">
                                     <div class="soc-fill @GetSocClass(v.SocPercent)"
@@ -110,15 +132,31 @@
             }
         </aside>
 
-        @if (_selectedVehicle is not null)
+        @foreach (var _selectedVehicle in _popups)
         {
-            <div class="vehicle-popup">
-                <button class="popup-close">✕</button>
+            <div class="vehicle-popup" @key="_selectedVehicle.VehicleId" data-pid="@_selectedVehicle.VehicleId">
+                <button class="popup-close" data-pid="@_selectedVehicle.VehicleId">✕</button>
 
                 <div class="popup-title">F@(_selectedVehicle.VehicleId.ToString("D2"))</div>
                 <div class="popup-row">
                     <span class="popup-label">STATE</span>
                     <span class="popup-value">@_selectedVehicle.ActivityState</span>
+                </div>
+                <div class="popup-row">
+                    <span class="popup-label">AT NODE</span>
+                    <span class="popup-value">@(_selectedVehicle.CurrentNodeId?.ToString() ?? "—")</span>
+                </div>
+                <div class="popup-row">
+                    <span class="popup-label">ALONG</span>
+                    <span class="popup-value">@AlongText(_selectedVehicle)</span>
+                </div>
+                <div class="popup-row">
+                    <span class="popup-label">LOADED</span>
+                    <span class="popup-value">@(_selectedVehicle.IsLoaded ? "YES" : "NO")</span>
+                </div>
+                <div class="popup-row">
+                    <span class="popup-label">MODE</span>
+                    <span class="popup-value">@_selectedVehicle.Mode</span>
                 </div>
                 <div class="popup-row">
                     <span class="popup-label">SOC</span>
@@ -128,6 +166,98 @@
                     <span class="popup-label">MISSION</span>
                     <span class="popup-value">@(_selectedVehicle.CurrentMissionId?.ToString() ?? "—")</span>
                 </div>
+                @if (_selectedVehicle.CurrentPart is not null)
+                {
+                    <div class="popup-row">
+                        <span class="popup-label">CURRENT</span>
+                        <span class="popup-value popup-part">@PartText(_selectedVehicle.CurrentPart)</span>
+                    </div>
+                }
+                @if (_selectedVehicle.NextPart is not null)
+                {
+                    <div class="popup-row">
+                        <span class="popup-label">NEXT</span>
+                        <span class="popup-value popup-part">@PartText(_selectedVehicle.NextPart)</span>
+                    </div>
+                }
+                <div class="popup-section-label">CONTROL</div>
+                <div class="vc-buttons">
+                    @if (_selectedVehicle.Mode == "OutOfService" && _selectedVehicle.LockedNodes.Count == 0)
+                    {
+                        <input type="text" class="vc-node" id="@NodeId(_selectedVehicle.VehicleId)" value="@RestartNodeText(_selectedVehicle)" title="Node to restart on" />
+                        <button class="vc-btn" data-vc="restart" data-vid="@_selectedVehicle.VehicleId">RESTART</button>
+                    }
+                    else if (_selectedVehicle.Mode == "OutOfService")
+                    {
+                        <button class="vc-btn" data-vc="return" data-vid="@_selectedVehicle.VehicleId">RETURN TO SERVICE</button>
+                    }
+                    else
+                    {
+                        @if (_selectedVehicle.Mode == "Manual")
+                        {
+                            <button class="vc-btn" data-vc="auto" data-vid="@_selectedVehicle.VehicleId">AUTO</button>
+                        }
+                        else
+                        {
+                            <button class="vc-btn vc-manual" data-vc="manual" data-vid="@_selectedVehicle.VehicleId">MANUAL</button>
+                        }
+                        <button class="vc-btn vc-oos" data-vc="oos" data-vid="@_selectedVehicle.VehicleId">OUT OF SERVICE</button>
+                    }
+                </div>
+                @if (_selectedVehicle.Mode != "OutOfService")
+                {
+                    <label class="vc-keep" title="Out of service normally releases the vehicle's locked nodes and moves. Tick to keep them held.">
+                        <input type="checkbox" id="@KeepId(_selectedVehicle.VehicleId)" /> Keep locked nodes &amp; moves
+                    </label>
+                }
+                <div id="@MsgId(_selectedVehicle.VehicleId)" class="builder-msg"></div>
+
+                <div class="popup-section-label">ROUTE</div>
+                <div class="popup-route">
+                    @foreach (var nodeId in _selectedVehicle.RouteNodeIds)
+                    {
+                        <span class="route-node @(nodeId == _selectedVehicle.CurrentNodeId ? "route-node-current" : "")">
+                            @nodeId
+                        </span>
+                    }
+                </div>
+
+                <div class="popup-section-label">LOCKED NODES</div>
+                <div class="popup-route">
+                    @if (_selectedVehicle.LockedNodes.Count == 0)
+                    {
+                        <span class="popup-empty">—</span>
+                    }
+                    @foreach (var n in _selectedVehicle.LockedNodes)
+                    {
+                        <span class="route-node" title="@n.NodeId">@NodeText(n)</span>
+                    }
+                </div>
+
+                <div class="popup-section-label">LOCKED MOVES</div>
+                <div class="popup-route">
+                    @if (_selectedVehicle.LockedMoves.Count == 0)
+                    {
+                        <span class="popup-empty">—</span>
+                    }
+                    @foreach (var m in _selectedVehicle.LockedMoves)
+                    {
+                        <span class="route-node" title="Move @m.MoveId">@NodeShort(m.From) → @NodeShort(m.To)</span>
+                    }
+                </div>
+
+                <div class="popup-section-label">WAITING ON</div>
+                <div class="popup-route">
+                    @if (_selectedVehicle.WaitedNodes.Count == 0)
+                    {
+                        <span class="popup-empty">—</span>
+                    }
+                    @foreach (var n in _selectedVehicle.WaitedNodes)
+                    {
+                        <span class="route-node route-node-wait" title="@n.NodeId">@WaitText(n)</span>
+                    }
+                </div>
+
                 <div class="popup-section-label">SOC HISTORY</div>
                 <div class="popup-chart">
                     @{
@@ -150,21 +280,851 @@
                         }
                     </svg>
                 </div>
-                <div class="popup-section-label">ROUTE</div>
-                <div class="popup-route">
-                    @foreach (var nodeId in _selectedVehicle.RouteNodeIds)
+            </div>
+        }
+
+
+        @if (_tsOpen && Tests.Enabled)
+        {
+            var tsBlock = Tests.Blocker();
+            <div class="test-dialog">
+                <button class="builder-close" data-ts="close">✕</button>
+                <div class="popup-title">DEADLOCK TESTS <span class="sc-tag">DEV ONLY</span></div>
+                @if (tsBlock is not null)
+                {
+                    <div class="ts-block">@tsBlock</div>
+                }
+                <div class="sc-toolbar">
+                    <button class="sc-btn sc-run" data-ts="runall">▶ RUN ALL</button>
+                    <button class="sc-btn sc-stop" data-ts="stop">■ STOP</button>
+                    <button class="sc-btn" data-ts="reset">RESET</button>
+                    <span class="sc-runline">@(_tsRun?.Running == true ? "RUNNING" : "IDLE")</span>
+                </div>
+                <div id="ts-msg" class="builder-msg">@_tsRun?.Message</div>
+                <div class="sc-gridwrap">
+                    <table class="sc-grid">
+                        <thead>
+                            <tr><th>SCENARIO</th><th>VEH</th><th>EXPECT</th><th>RESULT</th><th>SEC</th><th>DETAIL</th><th></th></tr>
+                        </thead>
+                        <tbody>
+                            @if (_tsRun is not null)
+                            {
+                                @foreach (var r in _tsRun.Rows)
+                                {
+                                    <tr title="@r.Description">
+                                        <td>@r.Name</td>
+                                        <td>@r.VehicleCount</td>
+                                        <td>@r.Expect</td>
+                                        <td class="@TsClass(r.Status)">@r.Status</td>
+                                        <td>@r.Seconds.ToString("F0")</td>
+                                        <td>@r.Detail</td>
+                                        <td><button class="sc-btn" data-ts="run" data-name="@r.Name">RUN</button></td>
+                                    </tr>
+                                }
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        }
+
+        @if (_scOpen && _builderOptions is not null)
+        {
+            var showRun = _scRun is not null && _scShowRun;
+            <div class="scenario-dialog">
+                <button class="builder-close" data-sc="close">✕</button>
+                <div class="popup-title">SIMULATION CHOREOGRAPHY <span class="sc-tag">SIMULATION / DEMO ONLY</span></div>
+                <div class="sc-note">T+ is local (wall-clock) time since RUN is pressed. Click selects a row (Ctrl+click toggles, Shift+click or drag selects a range). Double-click, right-click or &#9998; edits a row.</div>
+
+                <div class="sc-toolbar">
+                    <input id="sc-name" class="builder-select sc-name" placeholder="Simulation name" maxlength="64" />
+                    <button class="sc-btn" data-sc="save">SAVE</button>
+                    <select id="sc-saved" class="builder-select sc-saved">
+                        @foreach (var n in _scSaved)
+                        {
+                            <option value="@n">@n</option>
+                        }
+                    </select>
+                    <button class="sc-btn" data-sc="load">LOAD</button>
+                    <button class="sc-btn" data-sc="delete">DELETE</button>
+                </div>
+
+                <div class="sc-toolbar">
+                    <input id="sc-off" class="builder-select sc-off" placeholder="T+ mm:ss" value="0:00" />
+                    <select id="sc-pick" class="builder-select">
+                        @foreach (var n in _builderOptions.PickLocations)
+                        {
+                            <option value="@n">@n</option>
+                        }
+                    </select>
+                    <select id="sc-drop" class="builder-select">
+                        @foreach (var n in _builderOptions.DropLocations)
+                        {
+                            <option value="@n">@n</option>
+                        }
+                    </select>
+                    <select id="sc-pri" class="builder-select sc-pri">
+                        @foreach (var p in _builderOptions.Priorities)
+                        {
+                            <option value="@p" selected="@(p == "Normal")">@p</option>
+                        }
+                    </select>
+                    <button class="sc-btn" data-sc="add">ADD</button>
+                </div>
+
+                <div class="sc-toolbar">
+                    <button class="sc-btn sc-run" data-sc="run">▶ RUN</button>
+                    <button class="sc-btn sc-stop" data-sc="stop">■ STOP</button>
+                    <button class="sc-btn" data-sc="clear">CLEAR</button>
+                    <button class="sc-btn" data-sc="dup" title="Append copies of the selected rows to the end of the list">DUPLICATE SELECTED</button>
+                    <span class="sc-note">T+ shift</span>
+                    <input id="sc-shift" class="builder-select sc-off" value="0:00" title="Added to each copy's T+ (mm:ss)" />
+                    @if (showRun)
                     {
-                        <span class="route-node @(nodeId == _selectedVehicle.CurrentNodeId ? "route-node-current" : "")">
-                            @nodeId
-                        </span>
+                        <span class="sc-runline">@_scRun!.Name · started @_scRun.StartedAt · T+ @FormatOffset(_scRun.ElapsedSeconds) · @(_scRun.Running ? "RUNNING" : "COMPLETE")</span>
                     }
                 </div>
+                <div id="sc-msg" class="builder-msg"></div>
+
+                <div class="sc-gridwrap">
+                    <table class="sc-grid">
+                        <thead>
+                            <tr><th>#</th><th>T+</th><th>STAGED</th><th>MISSION</th><th>PICK</th><th>DROP</th><th>PRIORITY</th><th>VEHICLE</th><th>STATUS</th><th></th></tr>
+                        </thead>
+                        <tbody>
+                            @if (showRun)
+                            {
+                                @foreach (var row in _scRun!.Rows)
+                                {
+                                    <tr>
+                                        <td>@(row.Index + 1)</td>
+                                        <td>@FormatOffset(row.OffsetSeconds)</td>
+                                        <td>@(row.StagedAt ?? "—")</td>
+                                        <td>@(row.MissionId is int mid ? $"M{mid}" : "—")</td>
+                                        <td>@row.Pick@(row.PickNode is int pn ? $" ({pn})" : "")</td>
+                                        <td>@row.Drop@(row.DropNode is int dn ? $" ({dn})" : "")</td>
+                                        <td>@row.Priority</td>
+                                        <td>@(row.VehicleId is int v ? $"F{v:D2}" : "—")</td>
+                                        <td class="sc-status-@row.Status.ToLowerInvariant()">@row.Status</td>
+                                        <td></td>
+                                    </tr>
+                                }
+                            }
+                            else
+                            {
+                                @for (var i = 0; i < _scDraft.Count; i++)
+                                {
+                                    var m = _scDraft[i];
+                                    @if (i == _scEdit && _builderOptions is not null)
+                                    {
+                                        <tr class="sc-editrow" data-ridx="@i">
+                                            <td>@(i + 1)</td>
+                                            <td><input id="sce-off" class="builder-select" value="@FormatOffset(m.OffsetSeconds)" /></td>
+                                            <td>—</td>
+                                            <td>—</td>
+                                            <td>
+                                                <select id="sce-pick" class="builder-select">
+                                                    @foreach (var n in _builderOptions.PickLocations)
+                                                    {
+                                                        <option value="@n" selected="@(n == m.PickLocation)">@n</option>
+                                                    }
+                                                </select>
+                                            </td>
+                                            <td>
+                                                <select id="sce-drop" class="builder-select">
+                                                    @foreach (var n in _builderOptions.DropLocations)
+                                                    {
+                                                        <option value="@n" selected="@(n == m.DropLocation)">@n</option>
+                                                    }
+                                                </select>
+                                            </td>
+                                            <td>
+                                                <select id="sce-pri" class="builder-select">
+                                                    @foreach (var p in _builderOptions.Priorities)
+                                                    {
+                                                        <option value="@p" selected="@(p == m.Priority)">@p</option>
+                                                    }
+                                                </select>
+                                            </td>
+                                            <td>—</td>
+                                            <td class="sc-status-pending">Editing</td>
+                                            <td class="sc-editbtns">
+                                                <button class="sc-btn" data-sc="editsave" data-idx="@i">SAVE</button>
+                                                <button class="sc-btn" data-sc="editcancel">CANCEL</button>
+                                            </td>
+                                        </tr>
+                                    }
+                                    else
+                                    {
+                                        <tr data-ridx="@i" class="@(_scSel.Contains(i) ? "sc-sel" : "")">
+                                            <td>@(i + 1)</td>
+                                            <td>@FormatOffset(m.OffsetSeconds)</td>
+                                            <td>—</td>
+                                            <td>—</td>
+                                            <td>@m.PickLocation</td>
+                                            <td>@m.DropLocation</td>
+                                            <td>@m.Priority</td>
+                                            <td>—</td>
+                                            <td class="sc-status-pending">Draft</td>
+                                            <td>
+                                                <button class="board-cancel" data-sc="edit" data-idx="@i" title="Edit">&#9998;</button>
+                                                <button class="board-cancel" data-sc="remove" data-idx="@i" title="Remove">✕</button>
+                                            </td>
+                                        </tr>
+                                    }
+                                }
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        }
+
+        @if (_builderOpen && _builderOptions is not null)
+        {
+            <div class="mission-builder">
+                <button class="builder-close">✕</button>
+                <div class="popup-title">NEW MISSION</div>
+
+                <div class="popup-section-label">PICK AT</div>
+                <select id="mb-pick" class="builder-select">
+                    @foreach (var n in _builderOptions.PickLocations)
+                    {
+                        <option value="@n">@n</option>
+                    }
+                </select>
+
+                <div class="popup-section-label">DROP AT</div>
+                <select id="mb-drop" class="builder-select">
+                    @foreach (var n in _builderOptions.DropLocations)
+                    {
+                        <option value="@n">@n</option>
+                    }
+                </select>
+
+                <div class="popup-section-label">PRIORITY</div>
+                <select id="mb-pri" class="builder-select">
+                    @foreach (var p in _builderOptions.Priorities)
+                    {
+                        <option value="@p" selected="@(p == "Normal")">@p</option>
+                    }
+                </select>
+
+                <button class="builder-submit">ENQUEUE</button>
+                <div id="mb-msg" class="builder-msg"></div>
+            </div>
+        }
+
+        @if (_boardOpen && _board is not null)
+        {
+            <div class="mission-board">
+                <button class="board-close">✕</button>
+                <div class="popup-title">MISSION QUEUE</div>
+
+                <div class="popup-section-label">ACTIVE — @_board.Active.Count</div>
+                @if (_board.Active.Count == 0)
+                {
+                    <span class="popup-empty">—</span>
+                }
+                @foreach (var row in _board.Active)
+                {
+                    <div class="board-row">
+                        <div class="board-row-head">
+                            <span class="board-id">M@(row.MissionId)</span>
+                            <span class="board-veh">F@(row.VehicleId?.ToString("D2"))</span>
+                            <span class="board-state">@row.VehicleState</span>
+                            <span class="board-pri">@row.Priority</span>
+                            <span class="board-age">@FormatAge(row.AgeSeconds)</span>
+                        </div>
+                        <div class="board-parts">
+                            @for (var i = 0; i < row.Parts.Count; i++)
+                            {
+                                <span class="route-node @(i == row.CurrentIndex ? "route-node-current" : "")">@row.Parts[i].Operation · @row.Parts[i].Label</span>
+                            }
+                        </div>
+                    </div>
+                }
+
+                <div class="popup-section-label">QUEUED — @_board.QueuedTotal@(_board.QueuedTotal > _board.Queued.Count ? $" (showing {_board.Queued.Count})" : "")</div>
+                @if (_board.Queued.Count == 0)
+                {
+                    <span class="popup-empty">—</span>
+                }
+                @foreach (var row in _board.Queued)
+                {
+                    <div class="board-row">
+                        <div class="board-row-head">
+                            <span class="board-id">M@(row.MissionId)</span>
+                            <span class="board-pri">@row.Priority</span>
+                            <span class="board-age">@FormatAge(row.AgeSeconds)</span>
+                            <button class="board-cancel" title="Cancel mission" data-mid="@row.MissionId">✕</button>
+                        </div>
+                        <div class="board-parts">
+                            @foreach (var p in row.Parts)
+                            {
+                                <span class="route-node">@p.Operation · @p.Label</span>
+                            }
+                        </div>
+                    </div>
+                }
             </div>
         }
     </div>
 </div>
 
 @code {
+    // ----------------------------------------------------------------
+    // Vehicle control (manual / out of service). Buttons are plain HTML
+    // wired by fleet-map.js ([data-vc] -> VehicleControlJs).
+    // ----------------------------------------------------------------
+    [JSInvokable]
+    public async Task<string> VehicleControlJs(
+        string action, int vehicleId, bool keepLocks, string nodeText = "")
+    {
+        var name = $"F{vehicleId:D2}";
+        try
+        {
+            bool ok;
+            string msg;
+            switch (action)
+            {
+                case "manual":
+                    ok = await Fleet.SetVehicleManualAsync(vehicleId, true);
+                    msg = ok ? $"{name} is MANUAL: stopped, holding its locks."
+                             : $"{name}: not applicable.";
+                    break;
+                case "auto":
+                    ok = await Fleet.SetVehicleManualAsync(vehicleId, false);
+                    msg = ok ? $"{name} is AUTO: resuming."
+                             : $"{name}: not applicable.";
+                    break;
+                case "oos":
+                    ok = await Fleet.TakeVehicleOutOfServiceAsync(vehicleId, keepLocks);
+                    msg = ok ? $"{name} is OUT OF SERVICE (locks {(keepLocks ? "kept" : "released")})."
+                             : $"{name}: not applicable.";
+                    break;
+                case "return":
+                    await Fleet.ReturnVehicleToServiceAsync(vehicleId);
+                    msg = $"{name} returned to service.";
+                    break;
+                case "restart":
+                    if (!int.TryParse((nodeText ?? "").Trim(), out var restartNode))
+                    {
+                        msg = "Enter a valid restart node number.";
+                        break;
+                    }
+                    var restart = await Fleet.RestartVehicleAsync(vehicleId, restartNode);
+                    msg = restart.Ok ? $"{name} {restart.Message}" : restart.Message;
+                    break;
+                default:
+                    return "";
+            }
+
+            var detail = Broadcaster.GetVehicleDetail(vehicleId);
+            if (detail is not null)
+            {
+                var pi = _popups.FindIndex(p => p.VehicleId == vehicleId);
+                if (pi >= 0)
+                {
+                    _popups[pi] = detail;
+                    StateHasChanged();
+                }
+            }
+            return msg;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "VehicleControlJs {Action} F{Id} failed", action, vehicleId);
+            return $"Error: {ex.Message}";
+        }
+    }
+
+    // ----------------------------------------------------------------
+    // Simulation choreography (SIMULATION / DEMO ONLY). The draft lives in
+    // this circuit; playback lives in ScenarioService. Controls are plain
+    // HTML wired by fleet-map.js ([data-sc] buttons -> ScenarioActionJs).
+    // ----------------------------------------------------------------
+    private bool _scOpen;
+    private bool _scShowRun;
+    private readonly List<ScenarioMissionDef> _scDraft = new();
+    private readonly HashSet<int> _scSel = new();   // selected draft rows
+    private int _scAnchor = -1;                      // anchor for Shift+click
+    private int _scEdit = -1;                        // draft row being edited
+
+    private void ScResetView() { _scSel.Clear(); _scAnchor = -1; _scEdit = -1; }
+    private List<string> _scSaved = new();
+    private ScenarioRunDto? _scRun;
+    private System.Threading.CancellationTokenSource? _scCts;
+
+    private static string FormatOffset(int seconds)
+        => seconds >= 3600
+            ? $"{seconds / 3600}:{seconds % 3600 / 60:D2}:{seconds % 60:D2}"
+            : $"{seconds / 60}:{seconds % 60:D2}";
+
+    private static bool TryParseOffset(string? text, out int seconds)
+    {
+        seconds = 0;
+        var parts = (text ?? "").Trim().Split(':');
+        if (parts.Length is < 1 or > 3) return false;
+        var total = 0;
+        foreach (var p in parts)
+        {
+            if (!int.TryParse(p, out var n) || n < 0) return false;
+            total = total * 60 + n;
+        }
+        seconds = total;
+        return true;
+    }
+
+    [JSInvokable]
+    public Task<string> ScenarioActionJs(
+        string action, string name, string saved, string offset,
+        string pick, string drop, string priority, string idx)
+    {
+        string msg = "";
+        try
+        {
+            var running = Scenarios.IsRunning;
+            switch (action)
+            {
+                case "toggle":
+                    if (_scOpen) CloseScenario(); else OpenScenario();
+                    break;
+                case "close":
+                    CloseScenario();
+                    break;
+                case "add":
+                    if (running) { msg = "Simulation running: stop it first."; break; }
+                    if (!TryParseOffset(offset, out var off)) { msg = "T+ must be seconds, mm:ss or h:mm:ss."; break; }
+                    ScResetView();
+                    _scDraft.Add(new ScenarioMissionDef(off, pick, drop, priority));
+                    var sorted = _scDraft.OrderBy(m => m.OffsetSeconds).ToList(); // stable
+                    _scDraft.Clear(); _scDraft.AddRange(sorted);
+                    _scShowRun = false;
+                    msg = $"{_scDraft.Count} mission(s) in draft.";
+                    break;
+                case "remove":
+                    if (running) { msg = "Simulation running: stop it first."; break; }
+                    ScResetView();
+                    if (int.TryParse(idx, out var i) && i >= 0 && i < _scDraft.Count) _scDraft.RemoveAt(i);
+                    break;
+                case "clear":
+                    if (running) { msg = "Simulation running: stop it first."; break; }
+                    ScResetView();
+                    _scDraft.Clear(); Scenarios.ClearRun(); _scRun = null; _scShowRun = false;
+                    break;
+                case "select":
+                    {
+                        if (running) break;
+                        var sp = (idx ?? "").Split('|');
+                        if (sp.Length < 3 || !int.TryParse(sp[0], out var scA) || !int.TryParse(sp[1], out var scB)) break;
+                        if (scA < 0 || scB < 0 || scA >= _scDraft.Count || scB >= _scDraft.Count) break;
+                        var scCtrl = sp[2].Contains('c');
+                        var scShift = sp[2].Contains('s');
+                        if (scA != scB)
+                        {
+                            if (!scCtrl) _scSel.Clear();
+                            for (var k = Math.Min(scA, scB); k <= Math.Max(scA, scB); k++) _scSel.Add(k);
+                            _scAnchor = scA;
+                        }
+                        else if (scShift && _scAnchor >= 0 && _scAnchor < _scDraft.Count)
+                        {
+                            if (!scCtrl) _scSel.Clear();
+                            for (var k = Math.Min(_scAnchor, scA); k <= Math.Max(_scAnchor, scA); k++) _scSel.Add(k);
+                        }
+                        else if (scCtrl)
+                        {
+                            if (!_scSel.Remove(scA)) _scSel.Add(scA);
+                            _scAnchor = scA;
+                        }
+                        else
+                        {
+                            _scSel.Clear(); _scSel.Add(scA); _scAnchor = scA;
+                        }
+                        msg = $"{_scSel.Count} row(s) selected.";
+                        break;
+                    }
+                case "edit":
+                    if (running) { msg = "Simulation running: stop it first."; break; }
+                    if (int.TryParse(idx, out var scE) && scE >= 0 && scE < _scDraft.Count)
+                    {
+                        _scEdit = scE; _scSel.Clear(); _scSel.Add(scE); _scAnchor = scE;
+                    }
+                    break;
+                case "editcancel":
+                    _scEdit = -1;
+                    break;
+                case "editsave":
+                    if (running) { msg = "Simulation running: stop it first."; break; }
+                    if (_scEdit < 0 || _scEdit >= _scDraft.Count) { _scEdit = -1; break; }
+                    if (!TryParseOffset(offset, out var scOff)) { msg = "T+ must be seconds, mm:ss or h:mm:ss."; break; }
+                    _scDraft[_scEdit] = new ScenarioMissionDef(scOff, pick, drop, priority);
+                    msg = $"Row {_scEdit + 1} updated.";
+                    _scEdit = -1;
+                    break;
+                case "dup":
+                    {
+                        if (running) { msg = "Simulation running: stop it first."; break; }
+                        var scRows = _scSel.Where(k => k >= 0 && k < _scDraft.Count).OrderBy(k => k).ToList();
+                        if (scRows.Count == 0) { msg = "Select one or more rows first."; break; }
+                        var scShiftText = string.IsNullOrWhiteSpace(offset) ? "0:00" : offset;
+                        if (!TryParseOffset(scShiftText, out var scShiftSec)) { msg = "T+ shift must be seconds, mm:ss or h:mm:ss."; break; }
+                        var scFirst = _scDraft.Count;
+                        foreach (var k in scRows)
+                        {
+                            var src = _scDraft[k];
+                            _scDraft.Add(src with { OffsetSeconds = src.OffsetSeconds + scShiftSec });
+                        }
+                        _scEdit = -1;
+                        _scSel.Clear();
+                        for (var k = scFirst; k < _scDraft.Count; k++) _scSel.Add(k);
+                        _scAnchor = scFirst;
+                        _scShowRun = false;
+                        msg = $"{scRows.Count} mission(s) appended; {_scDraft.Count} in draft.";
+                        break;
+                    }
+                case "save":
+                    if (string.IsNullOrWhiteSpace(ScenarioService.SafeName(name))) { msg = "Enter a simulation name."; break; }
+                    if (_scDraft.Count == 0) { msg = "Nothing to save: add missions first."; break; }
+                    Scenarios.Save(new ScenarioDefinition(ScenarioService.SafeName(name), _scDraft.ToList()));
+                    _scSaved = Scenarios.ListSaved().ToList();
+                    msg = $"Saved '{ScenarioService.SafeName(name)}'.";
+                    break;
+                case "load":
+                    if (running) { msg = "Simulation running: stop it first."; break; }
+                    var def = Scenarios.Load(saved);
+                    if (def is null) { msg = "Pick a saved simulation to load."; break; }
+                    ScResetView();
+                    _scDraft.Clear(); _scDraft.AddRange(def.Missions);
+                    _scShowRun = false;
+                    msg = $"Loaded '{def.Name}' ({def.Missions.Count} missions).";
+                    break;
+                case "delete":
+                    msg = Scenarios.Delete(saved) ? $"Deleted '{saved}'." : "Pick a saved simulation to delete.";
+                    _scSaved = Scenarios.ListSaved().ToList();
+                    break;
+                case "run":
+                    var runName = ScenarioService.SafeName(name);
+                    if (runName.Length == 0) runName = "Unnamed";
+                    msg = Scenarios.Run(new ScenarioDefinition(runName, _scDraft.ToList()));
+                    _scRun = Scenarios.GetRun();
+                    _scShowRun = _scRun is not null;
+                    break;
+                case "stop":
+                    msg = Scenarios.Stop();
+                    _scRun = Scenarios.GetRun();
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "ScenarioActionJs {Action} failed", action);
+            msg = $"Error: {ex.Message}";
+        }
+        StateHasChanged();
+        return Task.FromResult(msg);
+    }
+
+    private void OpenScenario()
+    {
+        _builderOptions ??= MissionBoard.GetBuilderOptions();
+        _scSaved = Scenarios.ListSaved().ToList();
+        _scRun = Scenarios.GetRun();
+        _scShowRun = _scRun?.Running == true;
+        _scOpen = true;
+        StopScenarioRefresh();
+        var cts = new System.Threading.CancellationTokenSource();
+        _scCts = cts;
+        _ = RunScenarioRefreshAsync(cts.Token);
+    }
+
+    private void CloseScenario()
+    {
+        StopScenarioRefresh();
+        _scOpen = false;
+    }
+
+    private void StopScenarioRefresh()
+    {
+        var cts = System.Threading.Interlocked.Exchange(ref _scCts, null);
+        if (cts is null) return;
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        cts.Dispose();
+    }
+
+    private async Task RunScenarioRefreshAsync(System.Threading.CancellationToken ct)
+    {
+        try
+        {
+            using var timer = new System.Threading.PeriodicTimer(TimeSpan.FromSeconds(1));
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                try
+                {
+                    var snap = Scenarios.GetRun();
+                    SafeInvokeAsync(() =>
+                    {
+                        if (!ct.IsCancellationRequested)
+                        {
+                            _scRun = snap;
+                            StateHasChanged();
+                        }
+                        return Task.CompletedTask;
+                    }, nameof(RunScenarioRefreshAsync));
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Logger.LogError(ex, "Scenario refresh tick failed");
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    // ----------------------------------------------------------------
+    // Deadlock test harness (DEV ONLY). Logic lives in DeadlockTestService;
+    // buttons are wired by fleet-map.js ([data-ts] -> TestActionJs).
+    // ----------------------------------------------------------------
+    private bool _tsOpen;
+    private TestRunDto? _tsRun;
+    private System.Threading.CancellationTokenSource? _tsCts;
+
+    private static string TsClass(string status) => status switch
+    {
+        "PASS" => "ts-pass",
+        "FAIL" => "ts-fail",
+        "RUNNING" => "ts-running",
+        _ => "ts-pending",
+    };
+
+    [JSInvokable]
+    public Task<string> TestActionJs(string action, string name)
+    {
+        var msg = "";
+        try
+        {
+            switch (action)
+            {
+                case "toggle":
+                    if (_tsOpen) CloseTests(); else OpenTests();
+                    break;
+                case "close":
+                    CloseTests();
+                    break;
+                case "runall":
+                    msg = Tests.Run(null);
+                    break;
+                case "run":
+                    msg = Tests.Run(name);
+                    break;
+                case "stop":
+                    msg = Tests.Stop();
+                    break;
+                case "reset":
+                    msg = Tests.Reset();
+                    break;
+            }
+            _tsRun = Tests.GetRun();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "TestActionJs {Action} failed", action);
+            msg = $"Error: {ex.Message}";
+        }
+        StateHasChanged();
+        return Task.FromResult(msg);
+    }
+
+    private void OpenTests()
+    {
+        _tsRun = Tests.GetRun();
+        _tsOpen = true;
+        StopTestRefresh();
+        var cts = new System.Threading.CancellationTokenSource();
+        _tsCts = cts;
+        _ = RunTestRefreshAsync(cts.Token);
+    }
+
+    private void CloseTests()
+    {
+        StopTestRefresh();
+        _tsOpen = false;
+    }
+
+    private void StopTestRefresh()
+    {
+        var cts = System.Threading.Interlocked.Exchange(ref _tsCts, null);
+        if (cts is null) return;
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        cts.Dispose();
+    }
+
+    private async Task RunTestRefreshAsync(System.Threading.CancellationToken ct)
+    {
+        try
+        {
+            using var timer = new System.Threading.PeriodicTimer(TimeSpan.FromSeconds(1));
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                try
+                {
+                    var snap = Tests.GetRun();
+                    SafeInvokeAsync(() =>
+                    {
+                        if (!ct.IsCancellationRequested)
+                        {
+                            _tsRun = snap;
+                            StateHasChanged();
+                        }
+                        return Task.CompletedTask;
+                    }, nameof(RunTestRefreshAsync));
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Logger.LogError(ex, "Test refresh tick failed");
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    // ----------------------------------------------------------------
+    // Mission builder (#3). Controls are plain HTML read by fleet-map.js
+    // (Blazor events are not used on this page); only the option lists
+    // are rendered here.
+    // ----------------------------------------------------------------
+    private bool _builderOpen;
+    private MissionBuilderOptions? _builderOptions;
+
+    [JSInvokable]
+    public Task ToggleBuilderJs()
+    {
+        _builderOpen = !_builderOpen;
+        if (_builderOpen) _builderOptions ??= MissionBoard.GetBuilderOptions();
+        StateHasChanged();
+        return Task.CompletedTask;
+    }
+
+    [JSInvokable]
+    public Task CloseBuilderJs()
+    {
+        _builderOpen = false;
+        StateHasChanged();
+        return Task.CompletedTask;
+    }
+
+    [JSInvokable]
+    public Task<string> SubmitMissionJs(string pick, string drop, string priority)
+        => MissionBoard.CreateMissionAsync(pick, drop, priority);
+
+    // ----------------------------------------------------------------
+    // Mission queue viewer (#4). Per-circuit, like the vehicle popup:
+    // polls MissionBoardService once a second only while open.
+    // ----------------------------------------------------------------
+    private bool _boardOpen;
+    private MissionBoardDto? _board;
+    private System.Threading.CancellationTokenSource? _boardCts;
+
+    private static string FormatAge(int seconds)
+        => seconds >= 3600
+            ? $"{seconds / 3600}h{seconds % 3600 / 60:D2}m"
+            : $"{seconds / 60}:{seconds % 60:D2}";
+
+    // Invoked from fleet-map.js's document click handler (same pattern as
+    // OnVehicleClicked / ClosePopup): Blazor @onclick never fired here.
+    [JSInvokable]
+    public Task ToggleBoardJs() { ToggleBoard(); StateHasChanged(); return Task.CompletedTask; }
+
+    [JSInvokable]
+    public Task CloseBoardJs() { CloseBoard(); StateHasChanged(); return Task.CompletedTask; }
+
+    [JSInvokable]
+    public Task CancelMissionJs(int missionId) { CancelMission(missionId); StateHasChanged(); return Task.CompletedTask; }
+
+    private void ToggleBoard()
+    {
+        if (_boardOpen) CloseBoard(); else OpenBoard();
+    }
+
+    private void OpenBoard()
+    {
+        _board = MissionBoard.GetSnapshot();
+        _boardOpen = true;
+        StopBoardRefresh();
+        var cts = new System.Threading.CancellationTokenSource();
+        _boardCts = cts;
+        _ = RunBoardRefreshAsync(cts.Token);
+    }
+
+    private void CloseBoard()
+    {
+        StopBoardRefresh();
+        _boardOpen = false;
+        _board = null;
+    }
+
+    private void CancelMission(int missionId)
+    {
+        MissionBoard.Cancel(missionId);
+        _board = MissionBoard.GetSnapshot();
+    }
+
+    private void StopBoardRefresh()
+    {
+        var cts = System.Threading.Interlocked.Exchange(ref _boardCts, null);
+        if (cts is null) return;
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        cts.Dispose();
+    }
+
+    private async Task RunBoardRefreshAsync(System.Threading.CancellationToken ct)
+    {
+        try
+        {
+            using var timer = new System.Threading.PeriodicTimer(TimeSpan.FromSeconds(1));
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                try
+                {
+                    var snap = MissionBoard.GetSnapshot();
+                    SafeInvokeAsync(() =>
+                    {
+                        if (!ct.IsCancellationRequested)
+                        {
+                            _board = snap;
+                            StateHasChanged();
+                        }
+                        return Task.CompletedTask;
+                    }, nameof(RunBoardRefreshAsync));
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Logger.LogError(ex, "Mission board refresh tick failed");
+                }
+            }
+        }
+        catch (OperationCanceledException) { /* board closed */ }
+    }
+
+    // ----------------------------------------------------------------
+    // Popup display helpers (#5)
+    // ----------------------------------------------------------------
+    private static string NodeShort(NodeRefDto n)
+        => string.IsNullOrWhiteSpace(n.Name) ? n.NodeId.ToString() : n.Name!;
+
+    private static string NodeText(NodeRefDto n)
+        => string.IsNullOrWhiteSpace(n.Name)
+            ? n.NodeId.ToString()
+            : $"{n.Name} ({n.NodeId})";
+
+    private static string WaitText(NodeRefDto n)
+        => n.HeldByVehicleId is int holder
+            ? $"{NodeText(n)} · held by F{holder:D2}"
+            : NodeText(n);
+
+    private static string PartText(MissionPartDto p)
+        => $"{p.Operation} · {NodeText(p.Location)}";
+
     // ----------------------------------------------------------------
     // State
     //
@@ -193,7 +1153,14 @@
     private string _simTime = "00:00:00";
     private decimal _speedFactor = 60m;
 
-    private VehicleDetailDto? _selectedVehicle;
+    // One popup per clicked vehicle; each is closed on its own.
+    private readonly List<VehicleDetailDto> _popups = new();
+
+    private static string KeepId(int vehicleId) => $"vc-keep-{vehicleId}";
+    private static string NodeId(int vehicleId) => $"vc-node-{vehicleId}";
+    private static string RestartNodeText(VehicleDetailDto v)
+        => v.CurrentNodeId?.ToString() ?? "";
+    private static string MsgId(int vehicleId) => $"vc-msg-{vehicleId}";
 
     // #11b (9/28): the selected vehicle used to be ONE process-wide value
     // on DashboardBroadcaster, so a click in any browser changed the popup
@@ -323,7 +1290,11 @@
                     VehicleType = state.VehicleType,
                 };
             }
-            await JS.InvokeVoidAsync("fleetMap.updateStates", batch);
+            // JS interop is not available while the page is being
+            // prerendered (no circuit yet); _mapInitialized is only set by
+            // OnAfterRenderAsync in the live circuit.
+            if (_mapInitialized)
+                await JS.InvokeVoidAsync("fleetMap.updateStates", batch);
             StateHasChanged();
         }, nameof(HandleVehicleStatesUpdated));
     }
@@ -332,7 +1303,8 @@
     {
         SafeInvokeAsync(async () =>
         {
-            await JS.InvokeVoidAsync("fleetMap.updatePositions", batch);
+            if (_mapInitialized)
+                await JS.InvokeVoidAsync("fleetMap.updatePositions", batch);
         }, nameof(HandleVehiclePositionsUpdated));
     }
 
@@ -376,8 +1348,9 @@
     {
         SafeInvokeAsync(async () =>
         {
-            await JS.InvokeVoidAsync(
-                "fleetMap.setVehicleRoute", vehicleId, routeNodeIds.ToArray());
+            if (_mapInitialized)
+                await JS.InvokeVoidAsync(
+                    "fleetMap.setVehicleRoute", vehicleId, routeNodeIds.ToArray());
         }, nameof(HandleVehicleMissionUpdated));
     }
 
@@ -385,9 +1358,27 @@
     // Helper methods
     // ----------------------------------------------------------------
 
+    // Distance from the last reported node toward the next route node
+    private static string AlongText(VehicleDetailDto v)
+    {
+        if (v.CurrentNodeId is not int cur) return "—";
+        var idx = v.RouteNodeIds.IndexOf(cur);
+        var next = idx >= 0 && idx + 1 < v.RouteNodeIds.Count
+            ? v.RouteNodeIds[idx + 1] : (int?)null;
+        if (next is null) return "—";
+
+        var cm = v.DistanceSinceLastNodeCm;
+        var dist = cm < 100m ? $"{cm:F0} cm" : $"{cm / 100m:F2} m";
+        return $"+{dist} → {next}";
+    }
+
+    private static string LoadClass(bool loaded) => loaded ? "has-load" : "";
+
     private static string GetStateClass(string state) => state switch
     {
         "Idle"                  => "state-idle",
+        "Manual"                => "state-manual",
+        "OutOfService"          => "state-oos",
         "TravelingToPickup"     => "state-traveling",
         "ApproachingStand"      => "state-traveling",
         "TravelingLoaded"       => "state-loaded",
@@ -403,6 +1394,8 @@
     private static string GetStateAbbrev(string state) => state switch
     {
         "Idle"                  => "IDLE",
+        "Manual"                => "MAN",
+        "OutOfService"          => "OOS",
         "TravelingToPickup"     => "→PKP",
         "ApproachingStand"      => "→STD",
         "TravelingLoaded"       => "→DRP",
@@ -480,6 +1473,9 @@
         // Per-circuit popup refresh loop (#11b) — stop it too, so a
         // closed circuit doesn't keep polling for a popup nobody sees.
         StopPopupRefresh();
+        StopBoardRefresh();
+        StopScenarioRefresh();
+        StopTestRefresh();
     }
 
     // ----------------------------------------------------------------
@@ -513,18 +1509,19 @@
         var detail = Broadcaster.GetVehicleDetail(vehicleId);
         if (detail is not null)
         {
-            _selectedVehicle = detail;
-            StartPopupRefresh(vehicleId); // replaces any refresh for a previously clicked vehicle
+            var pi = _popups.FindIndex(p => p.VehicleId == vehicleId);
+            if (pi >= 0) _popups[pi] = detail; else _popups.Add(detail);
+            StartPopupRefresh();
             StateHasChanged();
         }
         return Task.CompletedTask;
     }
 
     [JSInvokable]
-    public Task ClosePopup()
+    public Task ClosePopup(int vehicleId)
     {
-        StopPopupRefresh();
-        _selectedVehicle = null;
+        _popups.RemoveAll(p => p.VehicleId == vehicleId);
+        if (_popups.Count == 0) StopPopupRefresh();
         StateHasChanged();
         return Task.CompletedTask;
     }
@@ -536,12 +1533,12 @@
     // only while this circuit's popup is open.
     // ----------------------------------------------------------------
 
-    private void StartPopupRefresh(int vehicleId)
+    private void StartPopupRefresh()
     {
-        StopPopupRefresh();
+        if (_popupCts is not null) return;   // one loop serves every open popup
         var cts = new System.Threading.CancellationTokenSource();
         _popupCts = cts;
-        _ = RunPopupRefreshAsync(vehicleId, cts.Token);
+        _ = RunPopupRefreshAsync(cts.Token);
     }
 
     private void StopPopupRefresh()
@@ -555,7 +1552,7 @@
     }
 
     private async Task RunPopupRefreshAsync(
-        int vehicleId, System.Threading.CancellationToken ct)
+        System.Threading.CancellationToken ct)
     {
         try
         {
@@ -565,16 +1562,15 @@
             {
                 try
                 {
-                    var detail = Broadcaster.GetVehicleDetail(vehicleId);
-                    if (detail is null) continue;
-
                     SafeInvokeAsync(() =>
                     {
-                        // Skip if the popup was closed or switched to
-                        // another vehicle while this update was queued.
-                        if (!ct.IsCancellationRequested)
+                        if (!ct.IsCancellationRequested && _popups.Count > 0)
                         {
-                            _selectedVehicle = detail;
+                            for (var i = 0; i < _popups.Count; i++)
+                            {
+                                var d = Broadcaster.GetVehicleDetail(_popups[i].VehicleId);
+                                if (d is not null) _popups[i] = d;
+                            }
                             StateHasChanged();
                         }
                         return Task.CompletedTask;
@@ -584,8 +1580,7 @@
                 {
                     // Log and keep going: one bad tick must not silently
                     // freeze the popup for the rest of its life.
-                    Logger.LogError(ex,
-                        "Popup refresh tick failed for V{VehicleId}", vehicleId);
+                    Logger.LogError(ex, "Popup refresh tick failed");
                 }
             }
         }
