@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -85,15 +85,13 @@ namespace AGV.Fleet.Services
                 _opportunitySlots.Count,
                 _mandatorySlots.Count);
 
-            while (!stoppingToken.IsCancellationRequested)
-            {
-                await Task.Delay(_evaluationInterval, stoppingToken);
-                if (stoppingToken.IsCancellationRequested) break;
-                EvaluateAllVehicles();
-            }
-
+            // Retired: FleetManagerService owns charge placement, charging
+            // start/stop and exit SOC (park-charge on ParkingPools chargers).
+            // The slot API below stays for the interface and thresholds.
             _logger.LogInformation(
-                "ChargeQueueManagerService stopped");
+                "ChargeQueueManagerService evaluator retired - " +
+                "FleetManagerService handles charging");
+            await Task.CompletedTask;
         }
 
         // ----------------------------------------------------------------

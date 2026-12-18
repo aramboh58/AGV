@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -246,6 +246,13 @@ namespace AGV.Fleet.Infrastructure
         /// Null = plain node check.
         /// </summary>
         public int? DistanceMm { get; init; }
+
+        /// <summary>
+        /// NodeWithItinerary only: the alternate node (column F) whose
+        /// presence in the vehicle's itinerary makes the check apply.
+        /// 0 = none.
+        /// </summary>
+        public int ItineraryNodeId { get; init; }
 
         /// <summary>
         /// Optional: engineer-specified description of what

@@ -1,4 +1,4 @@
-using AGV.Core.Entities;
+﻿using AGV.Core.Entities;
 using AGV.Core.Enums;
 using AGV.Core.Interfaces;
 using AGV.Core.Logging;
@@ -217,9 +217,18 @@ namespace AGV.Simulation.Services
                         break;
 
                     case "startcharging":
-                        state.StateMachine.TryTransition(
-                            ActivityState.OpportunityCharging);
+                    {
+                        // Host sends mode=mandatory for a mandatory charge
+                        var mandatory = action.Parameters.Any(p =>
+                            string.Equals(p.Key, "mode",
+                                StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(p.Value, "mandatory",
+                                StringComparison.OrdinalIgnoreCase));
+                        state.StateMachine.TryTransition(mandatory
+                            ? ActivityState.MandatoryCharging
+                            : ActivityState.OpportunityCharging);
                         break;
+                    }
 
                     case "stopcharging":
                         state.StateMachine.TryTransition(

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -247,6 +247,14 @@ namespace AGV.Routing.Services
                     if (blockedMoveIds.Contains(transition.MoveId))
                         continue;
 
+                    // Lanes are short-term roll storage: a DestinationOnly
+                    // node (lane head) may be the route's destination or its
+                    // origin, never a through node. Without this the router
+                    // used lanes as shortcuts between the aisle and the ring.
+                    if (transition.ToNodeId != destinationNodeId
+                        && graph.IsDestinationOnly(transition.ToNodeId))
+                        continue;
+
                     var neighborPose = (transition.ToNodeId,
                                         transition.ToHeadingBucket);
                     var tentativeG = current.GCost +
@@ -275,7 +283,7 @@ namespace AGV.Routing.Services
 
             // No path found
             _logger.LogDebug(
-                "No route found: vehicle {VehicleId} " +
+                "No route found (DestinationOnly nodes are not through nodes): vehicle {VehicleId} " +
                 "{Origin}→{Dest} after {Expansions} expansions",
                 vehicleId, originNodeId, destinationNodeId, expansions);
             return null;

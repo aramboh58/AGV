@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -88,7 +88,7 @@ namespace AGV.Fleet.Services
         // SOC bands (percent) that decide where an idle vehicle goes.
         private const decimal MandatoryBelowSoc = 30m;   // < : mandatory charge
         private const decimal ParkOnlyAboveSoc = 75m;    // > : park only, no charge
-        private const decimal QueueFloorSoc = 50m;       // queue only if >=
+        private const decimal DisplaceMinGapSoc = 10m;   // victim must have this many points more than the needy vehicle
 
         public FleetManagerService(
             VehicleRegistry registry,
@@ -496,7 +496,8 @@ namespace AGV.Fleet.Services
 
         private Task SendActionAsync(
             Vehicle vehicle, string actionType,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            params ActionParameter[] parameters)
             => _adapter.SendInstantActionAsync(
                 vehicle.SerialNumber,
                 new VehicleInstantAction
@@ -509,6 +510,7 @@ namespace AGV.Fleet.Services
                             ActionId = Guid.NewGuid().ToString("N")[..8],
                             ActionType = actionType,
                             BlockingType = "HARD",
+                            Parameters = parameters,
                         }
                     },
                 },
@@ -1017,9 +1019,18 @@ namespace AGV.Fleet.Services
             }
 
             // Update vehicle state
+            var prevActivity = vehicle.ActivityState;
             vehicle.UpdateBattery(update.BatteryStateOfCharge);
             vehicle.UpdateState(update.ActivityState, update.OrderState);
             vehicle.SetLoaded(update.IsLoaded);
+
+            if (prevActivity != update.ActivityState
+                && (IsChargingState(prevActivity) || IsChargingState(update.ActivityState)))
+                _dispatchLogger.LogInformation(
+                    "Vehicle {VehicleId} charge state {From} -> {To} at node {Node} (SOC {Soc:F1}%)",
+                    vehicle.VehicleId, prevActivity, update.ActivityState,
+                    update.LastNodeId > 0 ? update.LastNodeId : vehicle.CurrentNodeId,
+                    vehicle.BatteryStateOfCharge);
 
             if (update.LastNodeId > 0)
             {
@@ -1048,6 +1059,10 @@ namespace AGV.Fleet.Services
                     "Vehicle {VehicleId} parked at node {NodeId} ({Kind}, SOC {Soc:F0}%)",
                     vehicle.VehicleId, po.NodeId, po.Kind,
                     vehicle.BatteryStateOfCharge);
+
+                if (IsChargerNode(po.NodeId))
+                    await ManageChargingAsync(
+                        vehicle, _parkOrders[vehicle.VehicleId], stoppingToken);
             }
 
             // Picked up: send the drop leg as a new order
@@ -1483,14 +1498,29 @@ namespace AGV.Fleet.Services
                 .ThenBy(v => v.VehicleId)
                 .ToList();
 
+            await DisplaceForMandatoryAsync(vehicles, stoppingToken);
+
             foreach (var vehicle in vehicles)
             {
                 if (!_parkOrders.TryGetValue(vehicle.VehicleId, out var po))
                 {
+                    // Charging with no order behind it (restored state,
+                    // displaced, crushed): the contact retracts.
+                    if (vehicle.ActivityState == ActivityState.OpportunityCharging
+                        || vehicle.ActivityState == ActivityState.MandatoryCharging)
+                    {
+                        await SendActionAsync(vehicle, "stopCharging", stoppingToken);
+                        continue;
+                    }
                     if (!vehicle.IsAvailableForDispatch) continue;
+                    if (_awaitCharger.ContainsKey(vehicle.VehicleId)
+                        && await HandleAwaitChargerAsync(vehicle, stoppingToken))
+                        continue;
                     await AssignParkAsync(vehicle, stoppingToken);
                     continue;
                 }
+
+                _awaitCharger.TryRemove(vehicle.VehicleId, out _);
 
                 // Moved off its park node some other way (restart elsewhere):
                 // forget the order, it is re-evaluated as an idle vehicle.
@@ -1519,6 +1549,23 @@ namespace AGV.Fleet.Services
             ParkKind Kind, int NodeId, string OrderId, bool Arrived);
 
         private int _lastPoolTried;
+
+        // Charging: last start/stop command per vehicle (resend throttle),
+        // chargers a displaced vehicle may not pick while still standing on
+        // them, and pending displacements per mandatory vehicle.
+        private readonly ConcurrentDictionary<int, DateTime> _chargeCmdAt = new();
+        private readonly ConcurrentDictionary<int, int> _displacedFrom = new();
+        private readonly ConcurrentDictionary<int, DateTime> _displaceFor = new();
+
+        // A mandatory vehicle waiting in place (no queue order) for the
+        // charger a victim was evicted from.
+        private sealed record AwaitCharge(int VictimId, int NodeId, DateTime Since);
+        private readonly ConcurrentDictionary<int, AwaitCharge> _awaitCharger = new();
+        private const int AwaitChargerTimeoutSec = 90;
+
+        private static bool IsChargingState(ActivityState s)
+            => s == ActivityState.OpportunityCharging
+            || s == ActivityState.MandatoryCharging;
         private DateTime _lastNoCandLog = DateTime.MinValue;
 
         private bool IsChargerNode(int nodeId)
@@ -1582,11 +1629,14 @@ namespace AGV.Fleet.Services
 
         /// <summary>
         /// Picks the park / charge location for the vehicle by SOC:
-        ///   &lt;30%   mandatory: a free auto charger only.
-        ///   30-75% discretionary: free charger; else (SOC &gt;= 50%) free
-        ///          park-only, then the queue; below 50%: free park-only,
-        ///          else stay where it is.
+        ///   &lt;30%   mandatory: a free auto charger, else the queue.
+        ///   30-75% discretionary: free charger; else free park-only; else
+        ///          the queue.
         ///   &gt;75%   park-only, then the queue.
+        /// The queue is the push-out for any vehicle with no mission and no
+        /// free park / charge spot, at any SOC: it stays out of the way and
+        /// is upgraded to a charger when one frees up (lowest SOC first).
+        /// Returns null only when nothing, not even the queue, is reachable.
         /// </summary>
         private async Task<(ParkKind Kind, int NodeId, IReadOnlyList<int> Nodes,
                             IReadOnlyList<int>? Moves)?> ChooseParkAsync(
@@ -1594,25 +1644,24 @@ namespace AGV.Fleet.Services
         {
             var soc = v.BatteryStateOfCharge;
 
-            if (soc < MandatoryBelowSoc)
-            {
-                var c = await PickFromPoolAsync(v, _pools.ChargerNodes, false, ct);
-                return c is null ? null
-                    : (ParkKind.Mandatory, c.Value.NodeId, c.Value.Nodes, c.Value.Moves);
-            }
-
             if (soc <= ParkOnlyAboveSoc)
             {
-                var c = await PickFromPoolAsync(v, _pools.ChargerNodes, false, ct);
+                var c = await PickFromPoolAsync(v, ChargersFor(v), false, ct);
                 if (c is not null)
-                    return (ParkKind.Discretionary, c.Value.NodeId, c.Value.Nodes, c.Value.Moves);
+                    return (soc < MandatoryBelowSoc ? ParkKind.Mandatory : ParkKind.Discretionary,
+                        c.Value.NodeId, c.Value.Nodes, c.Value.Moves);
             }
 
-            var p = await PickFromPoolAsync(v, _pools.ParkOnlyNodes, false, ct);
-            if (p is not null)
-                return (ParkKind.Park, p.Value.NodeId, p.Value.Nodes, p.Value.Moves);
+            // A vehicle that needs charging keeps park-only spots free for
+            // vehicles that do not; it waits in the queue instead.
+            if (soc >= MandatoryBelowSoc)
+            {
+                var p = await PickFromPoolAsync(v, _pools.ParkOnlyNodes, false, ct);
+                if (p is not null)
+                    return (ParkKind.Park, p.Value.NodeId, p.Value.Nodes, p.Value.Moves);
+            }
 
-            if (soc >= QueueFloorSoc && _pools.QueueNodeId.HasValue)
+            if (_pools.QueueNodeId.HasValue)
             {
                 var q = await PickFromPoolAsync(
                     v, new[] { _pools.QueueNodeId.Value }, true, ct);
@@ -1702,6 +1751,222 @@ namespace AGV.Fleet.Services
             await _adapter.SendOrderAsync(v.SerialNumber, order, ct);
         }
 
+        private IEnumerable<int> ChargersFor(Vehicle v)
+        {
+            if (_displacedFrom.TryGetValue(v.VehicleId, out var n))
+            {
+                if (v.CurrentNodeId == n)
+                    return _pools.ChargerNodes.Where(x => x != n).ToList();
+                _displacedFrom.TryRemove(v.VehicleId, out _);
+            }
+            return _pools.ChargerNodes;
+        }
+
+        /// <summary>
+        /// A vehicle standing on its charger node: start charging (mode by
+        /// order kind), switch to mandatory when the order became mandatory,
+        /// and release it at the exit SOC (85% opportunity, 98% mandatory)
+        /// by dropping the order so it is re-evaluated as an idle vehicle.
+        /// </summary>
+        private async Task ManageChargingAsync(
+            Vehicle v, ParkOrder po, CancellationToken ct)
+        {
+            var th = _charging.GetThresholds();
+            var soc = v.BatteryStateOfCharge;
+            var mandatory = po.Kind == ParkKind.Mandatory;
+            var exit = mandatory ? th.MandatoryExitSoc : th.OpportunityExitSoc;
+            var st = v.ActivityState;
+            var charging = st == ActivityState.OpportunityCharging
+                        || st == ActivityState.MandatoryCharging;
+
+            if (soc >= exit)
+            {
+                if (charging)
+                    await SendActionAsync(v, "stopCharging", ct);
+                _parkOrders.TryRemove(v.VehicleId, out _);
+                _chargeCmdAt.TryRemove(v.VehicleId, out _);
+                _dispatchLogger.LogInformation(
+                    "Vehicle {VehicleId} charge complete at node {Node} (SOC {Soc:F0}%, {Kind}) - released",
+                    v.VehicleId, po.NodeId, soc, po.Kind);
+                return;
+            }
+
+            // Became mandatory while charging as opportunity: retract, then
+            // restart in mandatory mode on the next pass.
+            if (charging && mandatory && st == ActivityState.OpportunityCharging)
+            {
+                await SendActionAsync(v, "stopCharging", ct);
+                _chargeCmdAt.TryRemove(v.VehicleId, out _);
+                _dispatchLogger.LogInformation(
+                    "Vehicle {VehicleId} charging as opportunity but order is MANDATORY (SOC {Soc:F0}%) - stopping to restart in mandatory mode",
+                    v.VehicleId, soc);
+                return;
+            }
+
+            if (charging) return;
+            if (st != ActivityState.Idle || v.OrderState != OrderState.Idle) return;
+
+            var now = DateTime.UtcNow;
+            if (_chargeCmdAt.TryGetValue(v.VehicleId, out var last)
+                && (now - last).TotalSeconds < 8) return;
+            var resend = _chargeCmdAt.ContainsKey(v.VehicleId);
+            _chargeCmdAt[v.VehicleId] = now;
+
+            await SendActionAsync(v, "startCharging", ct,
+                new ActionParameter
+                {
+                    Key = "mode",
+                    Value = mandatory ? "mandatory" : "opportunity",
+                });
+            _dispatchLogger.LogInformation(
+                "Vehicle {VehicleId} {Resend}start {Mode} charging at node {Node} (SOC {Soc:F0}%, exit {Exit}%)",
+                v.VehicleId, resend ? "RESEND " : "",
+                mandatory ? "MANDATORY" : "opportunity",
+                po.NodeId, soc, exit);
+        }
+
+        /// <summary>
+        /// A vehicle below the mandatory SOC that finds no free charger
+        /// displaces the discretionary charger vehicle with the most charge
+        /// (at least DisplaceMinGapSoc points more than the needy one). The
+        /// victim stops charging, drops its order, and is re-placed (not back
+        /// on that charger while it stands there). A needy vehicle with no
+        /// order does NOT go to the queue: it waits in place for the charger
+        /// (HandleAwaitChargerAsync) and falls back to the queue only if it
+        /// is not vacated in time. One displacement per needy vehicle per
+        /// 90 s. Vehicles arrive here lowest SOC first.
+        /// </summary>
+        private async Task DisplaceForMandatoryAsync(
+            List<Vehicle> vehicles, CancellationToken ct)
+        {
+            foreach (var needy in vehicles)
+            {
+                if (needy.BatteryStateOfCharge >= MandatoryBelowSoc) break;
+
+                if (_parkOrders.TryGetValue(needy.VehicleId, out var npo)
+                    && IsChargerNode(npo.NodeId)) continue;
+                if (_awaitCharger.ContainsKey(needy.VehicleId)) continue;
+                if (_displaceFor.TryGetValue(needy.VehicleId, out var at)
+                    && (DateTime.UtcNow - at).TotalSeconds < 90) continue;
+
+                var free = await PickFromPoolAsync(
+                    needy, ChargersFor(needy), false, ct);
+                if (free is not null) continue;   // normal placement takes it
+
+                // Evictable: standing on a charger node, discretionary
+                // (or not yet ordered), with enough more charge.
+                var minVictimSoc = needy.BatteryStateOfCharge + DisplaceMinGapSoc;
+                Vehicle? victim = null;
+                var seen = new List<string>();
+                foreach (var x in vehicles)
+                {
+                    if (x.VehicleId == needy.VehicleId) continue;
+                    var node = x.CurrentNodeId ?? 0;
+                    if (!IsChargerNode(node)) continue;
+
+                    string why;
+                    var hasPo = _parkOrders.TryGetValue(x.VehicleId, out var vpo);
+                    if (hasPo && (vpo!.NodeId != node || !vpo.Arrived))
+                        why = "not settled";
+                    else if (hasPo && vpo!.Kind != ParkKind.Discretionary)
+                        why = "mandatory";
+                    else if (x.BatteryStateOfCharge < minVictimSoc)
+                        why = "SOC below " + minVictimSoc.ToString("F0") + "%";
+                    else
+                    {
+                        why = "eligible";
+                        if (victim is null
+                            || x.BatteryStateOfCharge > victim.BatteryStateOfCharge)
+                            victim = x;
+                    }
+                    seen.Add($"{node}:F{x.VehicleId}({x.BatteryStateOfCharge:F0}%,{why})");
+                }
+
+                if (victim is null)
+                {
+                    LogParkThrottled(needy,
+                        "mandatory: no free charger and no evictable vehicle (need >= "
+                        + minVictimSoc.ToString("F0") + "%) - chargers: "
+                        + (seen.Count == 0 ? "none occupied by an idle vehicle"
+                                           : string.Join(" ", seen)));
+                    continue;
+                }
+
+                _parkOrders.TryRemove(victim.VehicleId, out var removed);
+                var victimNode = victim.CurrentNodeId ?? 0;
+                if (IsChargingState(victim.ActivityState))
+                    await SendActionAsync(victim, "stopCharging", ct);
+
+                _displacedFrom[victim.VehicleId] = victimNode;
+                _displaceFor[needy.VehicleId] = DateTime.UtcNow;
+                _chargeCmdAt.TryRemove(victim.VehicleId, out _);
+
+                var waits = !_parkOrders.ContainsKey(needy.VehicleId);
+                if (waits)
+                    _awaitCharger[needy.VehicleId] = new AwaitCharge(
+                        victim.VehicleId, victimNode, DateTime.UtcNow);
+
+                _dispatchLogger.LogInformation(
+                    "Vehicle {Needy} (SOC {NeedySoc:F0}%) needs a charger: vehicle {Victim} (SOC {VictimSoc:F0}%, {Had}) displaced from node {Node}; candidates: {Seen}. {Next}",
+                    needy.VehicleId, needy.BatteryStateOfCharge,
+                    victim.VehicleId, victim.BatteryStateOfCharge,
+                    removed is null ? "no order yet" : removed.Kind + " order",
+                    victimNode, string.Join(" ", seen),
+                    waits ? "Needy vehicle waits in place for the node."
+                          : "Needy vehicle already has a queue order and will be re-ordered when the node frees.");
+            }
+        }
+
+        /// <summary>
+        /// A needy vehicle waiting for the charger a victim was evicted
+        /// from: go straight there once any charger is free, give up and
+        /// fall back to the normal placement (queue) after the timeout.
+        /// Returns true while the vehicle should keep waiting / was ordered.
+        /// </summary>
+        private async Task<bool> HandleAwaitChargerAsync(Vehicle v, CancellationToken ct)
+        {
+            if (!_awaitCharger.TryGetValue(v.VehicleId, out var w)) return false;
+
+            if (v.BatteryStateOfCharge >= MandatoryBelowSoc)
+            {
+                _awaitCharger.TryRemove(v.VehicleId, out _);
+                _dispatchLogger.LogInformation(
+                    "Vehicle {VehicleId} no longer mandatory (SOC {Soc:F0}%) - stops waiting for a charger",
+                    v.VehicleId, v.BatteryStateOfCharge);
+                return false;
+            }
+
+            var free = await PickFromPoolAsync(v, ChargersFor(v), false, ct);
+            if (free is not null)
+            {
+                _awaitCharger.TryRemove(v.VehicleId, out _);
+                _dispatchLogger.LogInformation(
+                    "Vehicle {VehicleId} (SOC {Soc:F0}%): charger node {Node} is free (vacated by vehicle {Victim}, waited {Secs:F0}s) - going directly, MANDATORY",
+                    v.VehicleId, v.BatteryStateOfCharge, free.Value.NodeId,
+                    w.VictimId, (DateTime.UtcNow - w.Since).TotalSeconds);
+                await IssueParkOrderAsync(
+                    v, (ParkKind.Mandatory, free.Value.NodeId,
+                        free.Value.Nodes, free.Value.Moves), ct);
+                return true;
+            }
+
+            var age = (DateTime.UtcNow - w.Since).TotalSeconds;
+            if (age > AwaitChargerTimeoutSec)
+            {
+                _awaitCharger.TryRemove(v.VehicleId, out _);
+                _dispatchLogger.LogWarning(
+                    "Vehicle {VehicleId} (SOC {Soc:F0}%): node {Node} not vacated by vehicle {Victim} after {Secs:F0}s - falling back to queue",
+                    v.VehicleId, v.BatteryStateOfCharge, w.NodeId, w.VictimId, age);
+                return false;
+            }
+
+            var victim = _registry.GetById(w.VictimId);
+            LogParkThrottled(v,
+                $"waiting {age:F0}s for charger node {w.NodeId} to be vacated by vehicle {w.VictimId} " +
+                $"(now at node {victim?.CurrentNodeId}, {victim?.ActivityState})");
+            return true;
+        }
+
         /// <summary>
         /// Re-evaluates a standing park order: a vehicle that dropped below
         /// 30% becomes mandatory; one below 75% parked on a non-charger moves
@@ -1710,25 +1975,30 @@ namespace AGV.Fleet.Services
         private async Task ReviewParkAsync(
             Vehicle v, ParkOrder po, CancellationToken ct)
         {
-            if (po.Kind == ParkKind.Mandatory) return;
             var soc = v.BatteryStateOfCharge;
 
             if (IsChargerNode(po.NodeId))
             {
-                // On (or heading to) a charger: only the kind can change.
-                if (soc < MandatoryBelowSoc)
+                // On (or heading to) a charger: the kind can change, and a
+                // vehicle sitting on it is charged / released by SOC.
+                if (soc < MandatoryBelowSoc && po.Kind != ParkKind.Mandatory)
                 {
-                    _parkOrders[v.VehicleId] = po with { Kind = ParkKind.Mandatory };
+                    po = po with { Kind = ParkKind.Mandatory };
+                    _parkOrders[v.VehicleId] = po;
                     _dispatchLogger.LogInformation(
                         "Vehicle {VehicleId} SOC {Soc:F0}% - charge at node {Node} is now MANDATORY",
                         v.VehicleId, soc, po.NodeId);
                 }
+                if (po.Arrived && v.CurrentNodeId == po.NodeId)
+                    await ManageChargingAsync(v, po, ct);
                 return;
             }
 
+            if (po.Kind == ParkKind.Mandatory) return;
+
             if (soc > ParkOnlyAboveSoc) return;
 
-            var c = await PickFromPoolAsync(v, _pools.ChargerNodes, false, ct);
+            var c = await PickFromPoolAsync(v, ChargersFor(v), false, ct);
             if (c is null) return;
 
             var kind = soc < MandatoryBelowSoc

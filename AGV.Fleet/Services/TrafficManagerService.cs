@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -10,6 +10,7 @@ using AGV.Core.Logging;
 using AGV.Core.Messages;
 using AGV.Fleet.Infrastructure;
 using AGV.Topology.Services;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -91,7 +92,18 @@ namespace AGV.Fleet.Services
         // or move that made its check fail. Lets deadlock detection see
         // cycles that run through checks, not just through node locks.
         // Guarded by _trafficLock.
-        private readonly Dictionary<int, (int Holder, int Guarded, bool IsMove)> _checkWaits = new();
+        private readonly Dictionary<int, (int Holder, int Guarded, bool IsMove, bool IsDistance, bool IsItinerary)> _checkWaits = new();
+
+        // Check-only deadlock yield. A cycle that persists (and that the
+        // fleet manager cannot re-route around) is broken by letting one
+        // check-blocked vehicle past its check once. Node/move locks stay
+        // strict, so vehicles still cannot occupy the same node.
+        // Both guarded by _trafficLock.
+        private readonly Dictionary<int, DateTime> _checkBypass = new();
+        private readonly Dictionary<string, (DateTime First, DateTime Last)> _cycleSeen = new();
+        private static readonly TimeSpan CheckYieldAfter = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan CheckBypassLife = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan CycleMemory = TimeSpan.FromSeconds(5);
 
         public TrafficManagerService(
             RuntimeBlockingState blockingState,
@@ -100,7 +112,8 @@ namespace AGV.Fleet.Services
             ChannelRegistry channels,
             ICustomizationApi customization,
             RoadMapGraphHolder graphHolder,
-            ILoggerFactory loggerFactory)
+            ILoggerFactory loggerFactory,
+            IConfiguration? configuration = null)
         {
             _graphHolder = graphHolder;
             _blockingState = blockingState;
@@ -111,6 +124,219 @@ namespace AGV.Fleet.Services
             _logger = loggerFactory.CreateLogger(LogDomains.Traffic);
             _lockLogger = loggerFactory.CreateLogger(LogDomains.LockManager);
             _deadlockLogger = loggerFactory.CreateLogger(LogDomains.Deadlock);
+
+            // Check yield (breaks a persistent check-only deadlock by letting
+            // one vehicle past its check). Off unless Traffic:CheckYieldEnabled
+            // is true: it can put vehicles head-on in a lane.
+            _checkYieldEnabled = bool.TryParse(
+                configuration?["Traffic:CheckYieldEnabled"], out var y) && y;
+            _logger.LogInformation(
+                "Traffic: check yield {State}", _checkYieldEnabled ? "ENABLED" : "disabled");
+            if (int.TryParse(configuration?["Traffic:MoveCheckKeyMultiplier"], out var mk) && mk > 0)
+                _moveKeyMultiplier = mk;
+            LoadAreas(configuration);
+        }
+
+        private readonly bool _checkYieldEnabled;
+        private readonly int _moveKeyMultiplier = 10000;
+
+        // ----------------------------------------------------------------
+        // Area capacity (implicit area checks, as in the FMC/JBT systems).
+        // An area is a node set with a vehicle capacity. A move from outside
+        // the area into it is held while the area is full. Moves inside the
+        // area and exits are never checked, so a full area can always drain.
+        // Entries from a DestinationOnly node (a vehicle coming back out of
+        // a storage lane) are exempt for the same reason.
+        // Config (Traffic:Zones, array; Traffic:Areas accepted as an older name):
+        // Name, Nodes ("2757-2763,7473"), optional Capacity (absent or 0 = no
+        // limit, so a zone can carry policies only), optional Policies.
+        // Neither section present = no zones.
+        // ----------------------------------------------------------------
+        private sealed record AreaDef(string Name, int Capacity, HashSet<int> Nodes,
+                                      HashSet<string> Policies);
+        // Named per-area policies (Traffic:Areas[].Policies, comma separated).
+        // Each is an explicit, logged, switchable layer; none is on by default.
+        //   WaiveGuardsOfEntryWaiters (old name WaiveGuardsForInside) - a vehicle
+        //     held at this zone's capacity entry does not
+        //     guard moves of vehicles already inside it. Only safe where a node
+        //     lock covers the whole vehicle footprint (a lock-protected footprint).
+        private const string PolicyWaiveGuardsForInside = "WaiveGuardsOfEntryWaiters";
+        private const string PolicyWaiveGuardsForInsideOld = "WaiveGuardsForInside";
+        private readonly List<AreaDef> _areas = new();
+        // Granted entry not yet visible as a node lock: (vehicle, area index) -> expiry.
+        // Guarded by _trafficLock.
+        private readonly Dictionary<(int Vehicle, int Area), DateTime> _areaReserved = new();
+        private readonly HashSet<(int Vehicle, int Area)> _areaHoldLogged = new();
+        private static readonly TimeSpan AreaReserveLife = TimeSpan.FromSeconds(20);
+
+        // Vehicles currently held at an area entry: vehicle -> (area, last retry).
+        // A vehicle waiting outside a full area must never block one already
+        // inside it (11/25: V8 held at 3559 by the area check was the guard
+        // node for V4 at 7473 inside the area, whose exit would have freed it).
+        // Guarded by _trafficLock.
+        private readonly Dictionary<int, (int Area, DateTime Last)> _areaWaiting = new();
+        private static readonly TimeSpan AreaWaitFresh = TimeSpan.FromSeconds(6);
+
+        /// <summary>True when 'holder' is held at the entry of an area that
+        /// 'requester' is already inside: the holder's node must not guard
+        /// the requester's move.</summary>
+        private bool GuardWaivedByAreaWait(int requester, int holder, int ownerNodeId)
+        {
+            if (_areas.Count == 0) return false;
+            lock (_trafficLock)
+            {
+                if (!_areaWaiting.TryGetValue(holder, out var w)) return false;
+                if (!_areas[w.Area].Policies.Contains(PolicyWaiveGuardsForInside)) return false;
+                var now = DateTime.UtcNow;
+                if (now - w.Last > AreaWaitFresh) { _areaWaiting.Remove(holder); return false; }
+                // "Inside" = holds a zone node, or is a lane return: a vehicle
+                // leaving a storage lane head (DestinationOnly) into the zone is
+                // exempt from the capacity limit, so it must not be blocked by
+                // an entry waiter either (12/2: V5 leaving lane 7470 was held by
+                // V1 waiting at 3559, which froze V6/V10/V8/V4 inside).
+                var waived = AreaOccupantsLocked(w.Area, now).Contains(requester)
+                    || (_areas[w.Area].Nodes.Contains(ownerNodeId)
+                        && _registry.GetById(requester)?.CurrentNodeId is int cn
+                        && _graphHolder.Graph?.IsDestinationOnly(cn) == true);
+                if (waived)
+                    _lockLogger.LogDebug(
+                        "Guard waived: V{Holder} is held at the entry of '{Area}', V{Req} is inside",
+                        holder, _areas[w.Area].Name, requester);
+                return waived;
+            }
+        }
+
+        private static HashSet<int> ParseNodeList(string? text)
+        {
+            var set = new HashSet<int>();
+            foreach (var part in (text ?? "").Split(
+                new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var p = part.Trim();
+                var dash = p.IndexOf('-', 1 > p.Length ? 0 : 1);
+                if (dash > 0 && int.TryParse(p[..dash], out var a)
+                    && int.TryParse(p[(dash + 1)..], out var b) && b >= a)
+                {
+                    for (var n = a; n <= b; n++) set.Add(n);
+                }
+                else if (int.TryParse(p, out var one)) set.Add(one);
+            }
+            return set;
+        }
+
+        private void LoadAreas(IConfiguration? configuration)
+        {
+            var section = configuration?.GetSection("Traffic:Zones");
+            if (section is null || !section.Exists())
+                section = configuration?.GetSection("Traffic:Areas");
+            var children = section?.GetChildren().ToList();
+            if (children is { Count: > 0 })
+            {
+                foreach (var c in children)
+                {
+                    var nodes = ParseNodeList(c["Nodes"]);
+                    var cap = 0; // 0 = no capacity limit
+                    if (!string.IsNullOrWhiteSpace(c["Capacity"])
+                        && (!int.TryParse(c["Capacity"], out cap) || cap < 0))
+                        cap = -1;
+                    if (nodes.Count == 0 || cap < 0)
+                    {
+                        _logger.LogWarning(
+                            "Traffic zone '{Name}' ignored: needs Nodes and a Capacity >= 0", c["Name"]);
+                        continue;
+                    }
+                    var pol = new HashSet<string>(
+                        (c["Policies"] ?? "").Split(new[] { ',', ';', ' ' },
+                            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+                        StringComparer.OrdinalIgnoreCase);
+                    if (pol.Remove(PolicyWaiveGuardsForInsideOld))
+                        pol.Add(PolicyWaiveGuardsForInside);
+                    _areas.Add(new AreaDef(c["Name"] ?? $"Zone{_areas.Count + 1}", cap, nodes, pol));
+                }
+            }
+
+            foreach (var a in _areas)
+                _logger.LogInformation(
+                    "Traffic zone '{Name}': capacity {Cap}, {Count} nodes, policies: {Policies}",
+                    a.Name, a.Capacity == 0 ? "unlimited" : a.Capacity.ToString(), a.Nodes.Count,
+                    a.Policies.Count == 0 ? "none" : string.Join(",", a.Policies));
+        }
+
+        /// <summary>Vehicles in area i: node-lock holders plus unexpired entry
+        /// reservations. Caller holds _trafficLock.</summary>
+        private HashSet<int> AreaOccupantsLocked(int i, DateTime now)
+        {
+            var occ = new HashSet<int>();
+            foreach (var n in _areas[i].Nodes)
+                if (_blockingState.GetNodeBlock(n) is { IsVehicleLock: true } b
+                    && b.LockedByVehicleId is int h)
+                    occ.Add(h);
+
+            foreach (var kv in _areaReserved.Where(k => k.Key.Area == i).ToList())
+            {
+                if (kv.Value <= now || occ.Contains(kv.Key.Vehicle))
+                    _areaReserved.Remove(kv.Key);
+                else
+                    occ.Add(kv.Key.Vehicle);
+            }
+            return occ;
+        }
+
+        private TrafficClearance EvaluateAreaEntry(int vehicleId, int fromNodeId, int toNodeId)
+        {
+            if (_areas.Count == 0) return TrafficClearance.Granted;
+            if (_graphHolder.Graph?.IsDestinationOnly(fromNodeId) == true)
+                return TrafficClearance.Granted;
+
+            for (var i = 0; i < _areas.Count; i++)
+            {
+                var area = _areas[i];
+                if (area.Capacity <= 0) continue; // policy-only zone
+                if (!area.Nodes.Contains(toNodeId) || area.Nodes.Contains(fromNodeId))
+                    continue;
+
+                string? holdLog = null;
+                lock (_trafficLock)
+                {
+                    var now = DateTime.UtcNow;
+                    var occ = AreaOccupantsLocked(i, now);
+                    if (occ.Contains(vehicleId))
+                    {
+                        _areaReserved[(vehicleId, i)] = now + AreaReserveLife;
+                        _areaWaiting.Remove(vehicleId);
+                        continue;
+                    }
+                    if (occ.Count >= area.Capacity)
+                    {
+                        _areaWaiting[vehicleId] = (i, now);
+                        if (_areaHoldLogged.Add((vehicleId, i)))
+                            holdLog = $"AREA FULL: vehicle {vehicleId} held at node {fromNodeId} " +
+                                      $"before entering '{area.Name}' via node {toNodeId} " +
+                                      $"(occupancy {occ.Count}/{area.Capacity}: " +
+                                      $"{string.Join(",", occ.OrderBy(v => v).Select(v => "V" + v))})";
+                        else
+                            _lockLogger.LogDebug(
+                                "Area check '{Area}': vehicle {V} held, occupancy {Occ}/{Cap}",
+                                area.Name, vehicleId, occ.Count, area.Capacity);
+                    }
+                    else
+                    {
+                        _areaReserved[(vehicleId, i)] = now + AreaReserveLife;
+                        _areaWaiting.Remove(vehicleId);
+                        if (_areaHoldLogged.Remove((vehicleId, i)))
+                            holdLog = $"AREA ENTRY: vehicle {vehicleId} enters '{area.Name}' via node " +
+                                      $"{toNodeId} after waiting (occupancy now {occ.Count + 1}/{area.Capacity})";
+                        else
+                            _lockLogger.LogDebug(
+                                "Area check '{Area}': vehicle {V} enters, occupancy {Occ}/{Cap}",
+                                area.Name, vehicleId, occ.Count + 1, area.Capacity);
+                        continue;
+                    }
+                }
+                if (holdLog is not null) _logger.LogInformation("{Msg}", holdLog);
+                return TrafficClearance.Hold;
+            }
+            return TrafficClearance.Granted;
         }
 
         // ----------------------------------------------------------------
@@ -299,6 +525,11 @@ namespace AGV.Fleet.Services
 
                 _vehicleItineraries.Remove(vehicleId);
                 _checkWaits.Remove(vehicleId);
+                foreach (var k in _areaReserved.Keys
+                    .Where(k => k.Vehicle == vehicleId).ToList())
+                    _areaReserved.Remove(k);
+                _areaHoldLogged.RemoveWhere(k => k.Vehicle == vehicleId);
+                _areaWaiting.Remove(vehicleId);
             }
 
             _logger.LogInformation(
@@ -519,10 +750,44 @@ namespace AGV.Fleet.Services
             var now = DateTime.UtcNow;
             var current = new HashSet<string>();
 
+            lock (_trafficLock)
+            {
+                foreach (var k in _cycleSeen
+                    .Where(kv => now - kv.Value.Last > CycleMemory)
+                    .Select(kv => kv.Key).ToList())
+                    _cycleSeen.Remove(k);
+            }
+
             foreach (var cycle in cycles)
             {
                 var signature = string.Join(",", cycle.OrderBy(v => v));
                 current.Add(signature);
+
+                // How long this cycle has been around (it can flap because
+                // a re-route restarts the contention ticks).
+                bool newlySeen;
+                TimeSpan age;
+                lock (_trafficLock)
+                {
+                    if (_cycleSeen.TryGetValue(signature, out var cs))
+                    {
+                        newlySeen = false;
+                        age = now - cs.First;
+                        _cycleSeen[signature] = (cs.First, now);
+                    }
+                    else
+                    {
+                        newlySeen = true;
+                        age = TimeSpan.Zero;
+                        _cycleSeen[signature] = (now, now);
+                    }
+                }
+                if (newlySeen)
+                    _deadlockLogger.LogWarning(
+                        "Deadlock detail: {Detail}",
+                        string.Join("; ", cycle.Select(v => DescribeWait(v, sustained))));
+                if (age >= CheckYieldAfter)
+                    TryYieldByCheckBypass(cycle, sustained, age);
 
                 var chain = string.Join(" → ", cycle.Select(v => $"V{v}"));
 
@@ -638,6 +903,84 @@ namespace AGV.Fleet.Services
             return cycles;
         }
 
+        private string DescribeWait(
+            int v, List<(int waitingVehicle, int wantedNode, int ticks)> sustained)
+        {
+            var wanted = sustained.Where(s => s.waitingVehicle == v)
+                .Select(s => s.wantedNode).FirstOrDefault();
+            var nb = wanted > 0 ? _blockingState.GetNodeBlock(wanted) : null;
+            if (nb?.LockedByVehicleId is int h && h != v)
+                return $"V{v} waits for node {wanted} held by V{h}";
+            lock (_trafficLock)
+            {
+                if (_checkWaits.TryGetValue(v, out var cw))
+                    return $"V{v} held entering node {wanted} by " +
+                           $"{(cw.IsItinerary ? "Itinerary" : cw.IsDistance ? "Distance" : cw.IsMove ? "Move" : "Node")} check " +
+                           $"(guard {(cw.IsMove ? "move" : "node")} {cw.Guarded} held by V{cw.Holder})";
+            }
+            return $"V{v} waits (reason unknown)";
+        }
+
+        /// <summary>
+        /// A cycle that has persisted for CheckYieldAfter and contains
+        /// vehicles blocked by a check (not a node lock) is broken by
+        /// letting one of them past its checks once. Order: Itinerary /
+        /// NodeWithItinerary first, then Node/Move, Distance last; lowest
+        /// vehicle id first. One yield at a time per cycle.
+        /// </summary>
+        private void TryYieldByCheckBypass(
+            List<int> cycle,
+            List<(int waitingVehicle, int wantedNode, int ticks)> sustained,
+            TimeSpan age)
+        {
+            if (!_checkYieldEnabled) return;
+            int victim;
+            (int Holder, int Guarded, bool IsMove, bool IsDistance, bool IsItinerary) cw;
+            lock (_trafficLock)
+            {
+                var now = DateTime.UtcNow;
+                if (cycle.Any(v => _checkBypass.TryGetValue(v, out var e) && e > now))
+                    return;
+
+                var candidates = new List<int>();
+                foreach (var v in cycle)
+                {
+                    if (!_checkWaits.TryGetValue(v, out var cwv)) continue;
+                    // Never yield a Distance check: it is the lane-occupancy guard
+                    // (11/21: yielding it put two vehicles head-on in a lane).
+                    if (cwv.IsDistance) continue;
+                    // blocked by a node lock held by another vehicle? then not a check wait
+                    var nodeLocked = sustained.Any(s =>
+                        s.waitingVehicle == v
+                        && _blockingState.GetNodeBlock(s.wantedNode)?.LockedByVehicleId
+                            is int h && h != v);
+                    if (!nodeLocked) candidates.Add(v);
+                }
+                if (candidates.Count == 0) return;
+
+                // Merge-arbitration (Itinerary) checks first: node locks still
+                // arbitrate physically. Node/Move next. Distance last: it is the
+                // lane-occupancy / following-distance guard (yielding it put two
+                // vehicles head-on in a lane on 11/21).
+                static int Rank((int Holder, int Guarded, bool IsMove,
+                                bool IsDistance, bool IsItinerary) w)
+                    => w.IsItinerary ? 0 : w.IsDistance ? 2 : 1;
+                victim = candidates
+                    .OrderBy(v => Rank(_checkWaits[v]))
+                    .ThenBy(v => v).First();
+                cw = _checkWaits[victim];
+                _checkBypass[victim] = now + CheckBypassLife;
+            }
+
+            _deadlockLogger.LogWarning(
+                "CHECK YIELD: deadlock {Chain} persisted {Age:F0}s with no way around it - " +
+                "vehicle {Victim} may pass its {Kind} check (guard {GuardKind} {Guarded} held by V{Holder}) once, " +
+                "on its next clearance request (node locks stay strict)",
+                string.Join(" → ", cycle.Select(v => $"V{v}")), age.TotalSeconds,
+                victim, cw.IsItinerary ? "Itinerary" : cw.IsDistance ? "Distance" : cw.IsMove ? "Move" : "Node",
+                cw.IsMove ? "move" : "node", cw.Guarded, cw.Holder);
+        }
+
         private void RequestResolution(List<int> cycle)
         {
             // The fleet manager owns routing: it re-routes one vehicle
@@ -657,10 +1000,71 @@ namespace AGV.Fleet.Services
             int moveId,
             CancellationToken cancellationToken)
         {
+            var result = await RunTableChecksAsync(
+                vehicleId, fromNodeId, toNodeId, moveId, cancellationToken);
+            // Area capacity last, so a slot is only reserved once every other
+            // check has passed.
+            if (result == TrafficClearance.Granted)
+                return EvaluateAreaEntry(vehicleId, fromNodeId, toNodeId);
+            // Held by a table check: if this move also enters a full zone, the
+            // vehicle is still an entry waiter (11/26: V4 held by a Node check
+            // at 7482 never reached the area check, so it was not seen as
+            // waiting and it blocked V3 inside the zone).
+            MarkAreaWaitIfFull(vehicleId, fromNodeId, toNodeId);
+            return result;
+        }
+
+        private void MarkAreaWaitIfFull(int vehicleId, int fromNodeId, int toNodeId)
+        {
+            if (_areas.Count == 0) return;
+            if (_graphHolder.Graph?.IsDestinationOnly(fromNodeId) == true) return;
+            for (var i = 0; i < _areas.Count; i++)
+            {
+                var area = _areas[i];
+                if (area.Capacity <= 0) continue;
+                if (!area.Nodes.Contains(toNodeId) || area.Nodes.Contains(fromNodeId)) continue;
+                lock (_trafficLock)
+                {
+                    var now = DateTime.UtcNow;
+                    var occ = AreaOccupantsLocked(i, now);
+                    if (!occ.Contains(vehicleId) && occ.Count >= area.Capacity)
+                        _areaWaiting[vehicleId] = (i, now);
+                }
+            }
+        }
+
+        private async Task<TrafficClearance> RunTableChecksAsync(
+            int vehicleId,
+            int fromNodeId,
+            int toNodeId,
+            int moveId,
+            CancellationToken cancellationToken)
+        {
+            // One-shot deadlock yield: this vehicle may pass its checks once.
+            bool bypass = false;
+            lock (_trafficLock)
+            {
+                if (_checkBypass.TryGetValue(vehicleId, out var expiry))
+                {
+                    bypass = expiry > DateTime.UtcNow;
+                    _checkBypass.Remove(vehicleId);
+                }
+                if (!bypass) _checkWaits.Remove(vehicleId); // re-set by a failing check
+            }
+            if (bypass)
+            {
+                _deadlockLogger.LogWarning(
+                    "CHECK YIELD used: vehicle {VehicleId} enters node {NodeId} " +
+                    "(from {From}) past its checks to break a deadlock",
+                    vehicleId, toNodeId, fromNodeId);
+                return TrafficClearance.Granted;
+            }
+
             var nodeChecks = _checkTable.GetNodeChecks(toNodeId);
-            // Move-owned checks: NYT move key = fromNode * 10000 + toNode
+            // Move-owned checks: VMM move key = fromNode * multiplier + toNode
+            // (multiplier from Traffic:MoveCheckKeyMultiplier, default 10000)
             var moveChecks = _checkTable.GetMoveChecks(
-                fromNodeId * 10000 + toNodeId);
+                fromNodeId * _moveKeyMultiplier + toNodeId);
             if (nodeChecks.Count == 0 && moveChecks.Count == 0)
                 return TrafficClearance.Granted;
 
@@ -672,11 +1076,15 @@ namespace AGV.Fleet.Services
 
                 if (result != TrafficClearance.Granted)
                 {
+                    var w = GetVehicleCheckWait(vehicleId);
                     _lockLogger.LogDebug(
                         "Check {CheckId} ({CheckType}) failed for " +
-                        "vehicle {VehicleId} at node {NodeId}: {Result}",
+                        "vehicle {VehicleId} at node {NodeId}: {Result}{Detail}",
                         check.CheckId, check.CheckType,
-                        vehicleId, toNodeId, result);
+                        vehicleId, toNodeId, result,
+                        w is null ? "" :
+                            $" - guard {(w.Value.IsMove ? "move" : "node")} " +
+                            $"{w.Value.GuardedId} held by V{w.Value.HolderVehicleId}");
                     return result;
                 }
             }
@@ -712,10 +1120,88 @@ namespace AGV.Fleet.Services
                         toNodeId,
                         cancellationToken),
 
-                // NodeWithItinerary, Itinerary:
-                // Phase 1 stub — pass through for now
+                CheckType.Itinerary or CheckType.NodeWithItinerary =>
+                    EvaluateItineraryCheck(check, vehicleId, fromNodeId, toNodeId),
+
                 _ => TrafficClearance.Granted,
             };
+        }
+
+        /// <summary>
+        /// Itinerary / NodeWithItinerary (VMM definition): the check
+        /// passes if the guarded node (column E) is not locked by another
+        /// vehicle, or if the tested node is NOT in the rest of the
+        /// vehicle's itinerary. Tested node: E for Itinerary, the alternate
+        /// node (column F) for NodeWithItinerary. So it holds only when the
+        /// guarded node is locked AND the vehicle's route still needs the
+        /// tested node. Itinerary range: current node -> destination.
+        /// NodeWithItinerary range: lock-to marker (furthest route node the
+        /// vehicle already holds) -> destination (Tim Grell, 11/24).
+        /// </summary>
+        private TrafficClearance EvaluateItineraryCheck(
+            CheckRecord check, int vehicleId, int fromNodeId, int ownerNodeId)
+        {
+            var guarded = check.GuardedResourceId;
+            var block = _blockingState.GetNodeBlock(guarded);
+            if (block is null) return TrafficClearance.Granted;      // not locked
+
+            var holder = block.LockedByVehicleId;
+            if (holder is int own && own == vehicleId)
+                return TrafficClearance.Granted;                     // own lock
+            if (holder is int ah && GuardWaivedByAreaWait(vehicleId, ah, ownerNodeId))
+                return TrafficClearance.Granted;
+
+            var tested = check.CheckType == CheckType.NodeWithItinerary
+                         && check.ItineraryNodeId > 0
+                ? check.ItineraryNodeId : guarded;
+
+            // VMM markers. Itinerary: from the vehicle's current marker
+            // (its current node) to the destination. NodeWithItinerary: from
+            // the lock-to marker (the furthest route node this vehicle already
+            // holds) to the destination.
+            var veh = _registry.GetById(vehicleId);
+            var route = veh?.PlannedRouteNodeIds;
+            var downstream = false;
+            var startIdx = 0;
+            if (route is { Count: > 0 })
+            {
+                var cur = -1;
+                var curNode = veh!.CurrentNodeId ?? fromNodeId;
+                for (var i = 0; i < route.Count && cur < 0; i++)
+                    if (route[i] == curNode) cur = i;
+                for (var i = 0; i < route.Count && cur < 0; i++)
+                    if (route[i] == fromNodeId) cur = i;
+                startIdx = Math.Max(cur, 0);
+
+                if (check.CheckType == CheckType.NodeWithItinerary)
+                {
+                    var lockTo = startIdx;
+                    for (var i = startIdx; i < route.Count; i++)
+                        if (_blockingState.GetNodeBlock(route[i])?.LockedByVehicleId
+                                is int lh && lh == vehicleId)
+                            lockTo = i;
+                    startIdx = lockTo;
+                }
+
+                for (var i = startIdx; i < route.Count; i++)
+                    if (route[i] == tested) { downstream = true; break; }
+            }
+
+            _lockLogger.LogDebug(
+                "{Type} check {CheckId}: vehicle {VehicleId} entering node {Owner}; " +
+                "guard node {Guarded} locked by {Holder}, node {Tested} " +
+                "{InRoute} between marker {Marker} and destination -> {Result}",
+                check.CheckType, check.CheckId, vehicleId, ownerNodeId, guarded,
+                holder is int hh ? "V" + hh : "engineer block", tested,
+                downstream ? "IS" : "is not",
+                route is { Count: > 0 } ? route[startIdx] : 0,
+                downstream ? "hold" : "clear");
+
+            if (!downstream) return TrafficClearance.Granted;
+
+            if (holder is int h)
+                NoteCheckWait(vehicleId, h, guarded, false, false, true);
+            return TrafficClearance.Hold;
         }
 
         /// <summary>
@@ -753,6 +1239,7 @@ namespace AGV.Fleet.Services
             // Engineer block: always blocks
             if (holder is not int h) return TrafficClearance.Hold;
             if (h == vehicleId) return TrafficClearance.Granted;
+            if (GuardWaivedByAreaWait(vehicleId, h, ownerNodeId)) return TrafficClearance.Granted;
 
             // No distance given: plain check
             if (check.DistanceMm is not int limitMm)
@@ -777,7 +1264,7 @@ namespace AGV.Fleet.Services
             var distMm = Math.Sqrt(dx * dx + dy * dy) * 10.0; // map is cm
 
             var clear = distMm > limitMm;
-            if (!clear) NoteCheckWait(vehicleId, h, check.GuardedResourceId, guardIsMove);
+            if (!clear) NoteCheckWait(vehicleId, h, check.GuardedResourceId, guardIsMove, true);
             _lockLogger.LogDebug(
                 "Distance check {CheckId}: vehicle {VehicleId} entering node " +
                 "{Owner}; {Kind} {Guarded} held by {Holder} at node {At}, " +
@@ -793,10 +1280,12 @@ namespace AGV.Fleet.Services
         // ----------------------------------------------------------------
 
         private void NoteCheckWait(
-            int vehicleId, int holderVehicleId, int guardedId, bool isMove)
+            int vehicleId, int holderVehicleId, int guardedId, bool isMove,
+            bool isDistance = false, bool isItinerary = false)
         {
             lock (_trafficLock)
-                _checkWaits[vehicleId] = (holderVehicleId, guardedId, isMove);
+                _checkWaits[vehicleId] =
+                    (holderVehicleId, guardedId, isMove, isDistance, isItinerary);
         }
 
         /// <summary>

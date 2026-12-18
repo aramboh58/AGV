@@ -1,4 +1,4 @@
-using Microsoft.EntityFrameworkCore;
+﻿using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using AGV.Fleet.Infrastructure;
 
@@ -28,7 +28,7 @@ namespace AGV.Host
             var rows = await db.Database.SqlQueryRaw<Row>(
                 "SELECT CheckId, OwnersName, OwnersType, OwnersNumber, CheckType, " +
                 "CheckNumber, CheckName, Enabled, DistanceMm, AplusCheckMacro, " +
-                "CheckOrder FROM TrafficCheck").ToListAsync();
+                "CheckOrder, ItineraryNode FROM TrafficCheck").ToListAsync();
 
             var records = new List<CheckRecord>();
             foreach (var r in rows)
@@ -43,11 +43,9 @@ namespace AGV.Host
                     "Itinerary" => CheckType.Itinerary,
                     _ => (CheckType?)null,
                 };
-                // APlus (script) checks and the itinerary check types are kept
-                // in the table but not evaluated yet.
-                if (type is null || type == CheckType.Aplus
-                    || type == CheckType.Itinerary
-                    || type == CheckType.NodeWithItinerary) continue;
+                // APlus (script) checks are kept in the table but not
+                // evaluated yet. Itinerary / NodeWithItinerary are evaluated.
+                if (type is null || type == CheckType.Aplus) continue;
 
                 records.Add(new CheckRecord
                 {
@@ -62,6 +60,7 @@ namespace AGV.Host
                     Description = r.CheckName,
                     EngineerName = r.OwnersName,
                     DistanceMm = r.DistanceMm,
+                    ItineraryNodeId = r.ItineraryNode,
                 });
             }
 
@@ -103,6 +102,7 @@ namespace AGV.Host
             public int? DistanceMm { get; set; }
             public string? AplusCheckMacro { get; set; }
             public int CheckOrder { get; set; }
+            public int ItineraryNode { get; set; }
         }
     }
 }
